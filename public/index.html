@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato AI Platform</title>
+  <style>
+    :root { color-scheme: dark; font: 15px/1.5 system-ui, sans-serif; background: #101510; color: #e9f2e7; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 20px max(24px, calc((100% - 1120px)/2)); border-bottom: 1px solid #29342a; }
+    h1 { margin: 0; font-size: 19px; } h1 span { color: #9cdb72; }
+    main { max-width: 1120px; padding: 28px 24px; margin: auto; }
+    .bar { display: flex; gap: 10px; align-items: center; margin-bottom: 20px; }
+    input { background: #182119; border: 1px solid #39483b; color: inherit; border-radius: 7px; padding: 10px 12px; }
+    input[type=password] { width: min(390px, 70vw); }
+    button { color: #14200f; background: #a7e879; border: 0; border-radius: 7px; padding: 10px 15px; font-weight: 650; cursor: pointer; }
+    button:hover { background: #c1fa9b; }
+    .cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 22px; }
+    .card, section { background: #171e18; border: 1px solid #29362a; border-radius: 10px; padding: 16px; }
+    .label { color: #9cad9d; font-size: 13px; } .value { font-size: 25px; margin-top: 5px; }
+    .columns { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    h2 { font-size: 16px; margin: 0 0 14px; }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { padding: 9px 6px; border-bottom: 1px solid #2b372c; text-align: left; }
+    th { color: #aabdac; font-weight: 550; }
+    pre { max-height: 260px; overflow: auto; white-space: pre-wrap; color: #b2c7b3; }
+    .form { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    .form input { min-width: 90px; flex: 1; }
+    #status { color: #9cdb72; font-size: 13px; }
+    @media(max-width: 760px) { .cards { grid-template-columns: repeat(2, 1fr); } .columns { grid-template-columns: 1fr; } header { padding: 16px 20px; } }
+  </style>
+</head>
+<body>
+  <header><h1>🍅 <span>Tomato</span> AI Platform</h1><span>Gateway control plane</span></header>
+  <main>
+    <div class="bar"><input id="token" type="password" placeholder="Admin token (TOMATO_ADMIN_TOKEN)"><button id="refresh">Refresh dashboard</button><span id="status"></span></div>
+    <div class="cards">
+      <div class="card"><div class="label">Requests</div><div class="value" id="requests">—</div></div>
+      <div class="card"><div class="label">p50 / p95 latency</div><div class="value" id="latency">—</div></div>
+      <div class="card"><div class="label">Error rate</div><div class="value" id="errors">—</div></div>
+      <div class="card"><div class="label">Spend (₹)</div><div class="value" id="spend">—</div></div>
+    </div>
+    <div class="columns">
+      <section><h2>Teams & spend</h2><table><thead><tr><th>Team</th><th>Requests</th><th>Tokens used / limit</th><th>Spend ₹ used / limit</th></tr></thead><tbody id="teams"></tbody></table>
+        <div class="form"><input id="teamName" placeholder="New team name"><input id="teamRpm" type="number" placeholder="RPM" value="60"><input id="teamBudget" type="number" placeholder="Budget ₹" value="1000"><input id="teamTokenBudget" type="number" placeholder="Token budget" value="100000"><button id="createTeam">Create team</button></div><pre id="newKey"></pre>
+      </section>
+      <section><h2>Recent traces</h2><table><thead><tr><th>Team</th><th>Provider</th><th>Tokens</th><th>Latency</th><th>Route</th></tr></thead><tbody id="traces"></tbody></table></section>
+    </div>
+  </main>
+  <script>
+    const token = () => document.querySelector("#token").value;
+    async function api(path, options = {}) {
+      const response = await fetch(path, { ...options, headers: { "content-type": "application/json", "x-admin-token": token(), ...(options.headers || {}) } });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error && data.error.message || data.error || `HTTP ${response.status}`);
+      return data;
+    }
+    async function refresh() {
+      try {
+        const [metrics, traceData] = await Promise.all([api("/api/metrics"), api("/api/traces?limit=12")]);
+        document.querySelector("#requests").textContent = metrics.requests || 0;
+        document.querySelector("#latency").textContent = `${metrics.p50_latency_ms || 0} / ${metrics.p95_latency_ms || 0} ms`;
+        document.querySelector("#errors").textContent = `${((metrics.error_rate || 0) * 100).toFixed(1)}%`;
+        document.querySelector("#spend").textContent = Number(metrics.spend_inr || 0).toFixed(3);
+        document.querySelector("#teams").innerHTML = metrics.teams.map(t => `<tr><td>${escapeHtml(t.name)}</td><td>${t.requests || 0}</td><td>${t.tokens_used || 0} / ${t.token_budget}</td><td>₹${Number(t.spent_inr || 0).toFixed(3)} / ₹${Number(t.budget_inr || 0).toFixed(3)}</td></tr>`).join("");
+        document.querySelector("#traces").innerHTML = traceData.traces.map(t => `<tr><td>${escapeHtml(t.team_name)}</td><td>${escapeHtml(t.provider || "—")}</td><td>${t.prompt_tokens + t.completion_tokens}</td><td>${t.latency_ms} ms</td><td>${t.route}${t.cache_hit ? " · cache" : ""}${t.fallback ? " · fallback" : ""}</td></tr>`).join("");
+        document.querySelector("#status").textContent = "Updated";
+      } catch (error) { document.querySelector("#status").textContent = error.message; }
+    }
+    function escapeHtml(text) { return String(text).replace(/[&<>"']/g, char => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[char])); }
+    document.querySelector("#refresh").addEventListener("click", refresh);
+    document.querySelector("#createTeam").addEventListener("click", async () => {
+      try {
+        const result = await api("/api/teams", { method: "POST", body: JSON.stringify({ name: document.querySelector("#teamName").value || "team", rpm: Number(document.querySelector("#teamRpm").value), budget_inr: Number(document.querySelector("#teamBudget").value), token_budget: Number(document.querySelector("#teamTokenBudget").value) }) });
+        document.querySelector("#newKey").textContent = `API key (shown once): ${result.api_key}`;
+        await refresh();
+      } catch (error) { document.querySelector("#status").textContent = error.message; }
+    });
+  </script>
+</body>
+</html>

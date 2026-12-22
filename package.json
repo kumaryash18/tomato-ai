@@ -1,0 +1,14 @@
+{
+  "name": "tomato-ai-platform",
+  "version": "0.1.0",
+  "private": true,
+  "description": "OpenAI-compatible LLM gateway and internal AI platform",
+  "scripts": {
+    "start": "node --env-file=.env --experimental-sqlite server.js",
+    "dev": "node --watch --env-file=.env --experimental-sqlite server.js",
+    "test": "node --experimental-sqlite --test"
+  },
+  "engines": {
+    "node": ">=22.5"
+  }
+}
