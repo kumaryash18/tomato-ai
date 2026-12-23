@@ -1,49 +1,129 @@
 # Tomato AI Platform
 
-An OpenAI-compatible LLM gateway with team-scoped keys, provider routing and fallback, policy limits, a semantic response cache, PII scrubbing, async traces, prompt versioning, eval runs, and a small control-plane dashboard.
+An OpenAI-compatible gateway and shared workspace for teams using Gemini and Groq. It includes team API keys, routing and fallback, budgets, guardrails, caching, traces, prompt versioning, evals, and a refund-agent demo.
 
-## Run locally
+## Quick start
 
-Requires Node.js 22.5+ (SQLite is provided by `node:sqlite`).
+Requirements: Node.js 22.5 or later.
 
 ```powershell
 Copy-Item .env.example .env
+# Edit .env: set TOMATO_ADMIN_TOKEN and at least one provider API key.
 npm test
 npm start
 ```
 
-Set `TOMATO_ADMIN_TOKEN` to a long, secret value before using the admin API or exposing the service; admin routes fail closed when it is unset. `TOMATO_EVAL_MODE=true` enables the exact automated evaluation hooks; disable it in production. Data is persisted in `TOMATO_DATA_DIR` (default `./data`).
+Open [http://localhost:8080](http://localhost:8080) for the dashboard. The start script loads `.env`. Never use the example admin token in a deployed environment.
 
-The local provider is deterministic and is intended for development and tests. Configure `GEMINI_API_KEY` and/or `GROQ_API_KEY` to enable real providers. Gemini uses Google's native Generative Language API; set `GEMINI_MODEL` (default `gemini-2.5-flash`) and optionally `GEMINI_BASE_URL`. Groq endpoint and model can be overridden with `GROQ_BASE_URL` and `GROQ_MODEL`. The gateway translates its OpenAI-compatible chat-completions messages, tool calls, and JSON-schema requests to Gemini's native API, then normalizes Gemini responses back to the same gateway contract. Routing prefers available providers according to the team's policy and falls back to local when external providers are unavailable.
+## Configuration
 
-Provider diagnostics are emitted as JSON lines to stderr/stdout. At startup, `provider_configuration` shows which external providers have credentials configured. On each failure, `provider_attempt_failed` includes the request ID, provider, attempt number, HTTP status, provider error code, retryability, and sanitized error message. `provider_fallback_selected` names the selected fallback and whether the cause was provider failures, open circuit breakers, or missing provider configuration. Prompts and API keys are not logged.
+| Variable | Purpose |
+| --- | --- |
+| `TOMATO_ADMIN_TOKEN` | Required for admin APIs and dashboard data. Admin routes fail closed when unset. |
+| `TOMATO_EVAL_MODE` | Defaults to `false`. Enables the unauthenticated automated-test hooks described below; turn off outside testing. |
+| `TOMATO_DATA_DIR` | SQLite database directory; defaults to `./data`. |
+| `GEMINI_API_KEY` | Enables Gemini. |
+| `GEMINI_MODEL` | Gemini model ID; defaults to `gemini-2.5-flash` if unset. `.env.example` contains a sample value. |
+| `GEMINI_BASE_URL` | Gemini API base URL; defaults to Google's Generative Language API. |
+| `GEMINI_EMBEDDING_MODEL` | Gemini embedding model used by semantic cache; defaults to `gemini-embedding-001`. |
+| `GEMINI_COST_PER_1K_TOKENS_INR`, `GROQ_COST_PER_1K_TOKENS_INR`, `GEMINI_EMBEDDING_COST_PER_1K_TOKENS_INR` | INR estimates used for budget accounting; set these to your current provider rates. |
+| `GROQ_API_KEY` | Enables Groq fallback/routing. |
+| `GROQ_MODEL`, `GROQ_BASE_URL` | Optional Groq model and API endpoint overrides. |
+| `TOMATO_CACHE_THRESHOLD`, `TOMATO_CACHE_TTL_SECONDS` | Semantic-cache similarity threshold and entry lifetime. |
 
-## API
+Set one or both provider keys. Gemini uses Google's native API; the gateway translates chat messages, tool calls, and JSON-schema requests to and from the OpenAI-compatible gateway contract.
 
-`POST /v1/chat/completions` accepts OpenAI chat-completions payloads, bearer API keys, SSE streaming, and function tools. Every message must include a supported `role` (`system`, `user`, `assistant`, or `tool`) and `content`/tool-call data. Unknown model names (including `auto`) use the team's routing policy. The chaos hook `X-Tomato-Chaos: fail-provider=<name>` forces that provider to fail for that request, allowing the normal fallback path to run.
+## Chat API
 
-Create a team with `POST /api/teams` and `X-Admin-Token: <TOMATO_ADMIN_TOKEN>`. The response contains a one-time `api_key`. Set `TOMATO_EVAL_MODE=true` to enable:
+`POST /v1/chat/completions` requires a team key in `Authorization: Bearer <API_KEY>`.
 
-- `POST /api/eval/team` with optional `rpm`, `budget_inr`, `blocked_topics`; returns `{"api_key":"..."}`.
-- `GET /api/eval/providers` returning provider names accepted by the chaos header.
+```json
+{
+  "model": "auto",
+  "messages": [
+    { "role": "system", "content": "You are a helpful assistant." },
+    { "role": "user", "content": "Help me check my order." }
+  ],
+  "temperature": 0
+}
+```
 
-Admin endpoints under `/api` cover teams and policies, providers, traces, metrics, semantic-cache stats, prompt versions and promotion, and eval datasets/runs. The dashboard is served at `/`.
+Supported features include chat completions, function tools, JSON-schema output, and incremental SSE responses when `stream: true`. Gemini and Groq stream text and tool-call deltas through the gateway. Every message needs a supported role: `system`, `user`, `assistant`, or `tool`.
 
-## Architecture and limitations
+`model: "auto"` routes using the team's policy. Policies are `cheapest`, `fastest`, and `best-quality`; routing uses configured providers and internal estimates/ordering, not live price or latency discovery. Sending `"model": "local"` explicitly selects the local adapter instead of applying the team policy. `X-Tomato-Chaos: fail-provider=gemini` or `fail-provider=groq` forces that provider to fail for the request so fallback can be tested.
 
-The gateway keeps provider calls on the request path and sends trace records to a dedicated Node worker thread; it does not wait for trace writes before responding. SQLite WAL backs teams, keys, prompt versions, eval datasets/runs, and traces. This single-instance design is intentionally a starter implementation; for multi-instance production use, move traces/eval jobs to a durable queue and use shared Redis/Postgres limits, budget reservations, and cache storage.
+JSON-schema constrained streams are validated before delivery, so that path buffers the provider result and may make one repair attempt. Requests without `max_tokens` use a 1,024-token output cap for budget reservation; explicit values must be between 1 and 8,192.
 
-The cache uses a deterministic local token-vector similarity function (not an external embedding model), scopes entries by team/model, caches only explicit temperature-zero requests, excludes tool calls and structured output, applies a configurable threshold and TTL, and also checks an exact request key. It is an MVP trade-off: use a vetted embedding model and conservative per-task cache policies before enabling approximate matches on sensitive workloads. Per-team token and INR budgets are enforced using provider usage when supplied; external provider estimates are used only when usage is absent. The local provider returns deterministic usage estimates.
+## Teams and admin API
 
-Provider circuit breakers open after three consecutive failures for 15 seconds, then allow requests again. A failure at a provider advances to the next eligible provider. Retryable failures get one bounded retry with backoff, then routing advances to the next provider. Eval runs execute asynchronously and store status/results for polling. The demo refund endpoint looks up a small in-memory mock orders table and sends both reasoning steps through the gateway.
+Admin endpoints use `X-Admin-Token: <TOMATO_ADMIN_TOKEN>`.
 
-## Deployment
+| Endpoint | Purpose |
+| --- | --- |
+| `POST /api/teams` | Create a team and one-time API key. Accepts `name`, `rpm`, `budget_inr`, `token_budget`, `policy`, and `blocked_topics`. |
+| `GET /api/teams`, `PATCH /api/teams/{id}` | View or update team settings. |
+| `GET /api/teams/{id}/keys` | List key IDs, labels, and creation timestamps for a team. |
+| `POST /api/teams/{id}/keys` | Create an additional team API key. Accepts an optional `label`. |
+| `DELETE /api/teams/{id}/keys/{keyId}` | Revoke a team API key; the team's final key cannot be revoked. |
+| `GET /api/providers` | Provider configuration status. |
+| `GET /api/metrics`, `GET /api/traces` | Workspace metrics and recent request traces. |
+| `GET /api/cache` | Cache size and hit rate. |
 
-Build and run with Docker:
+API key secrets are returned only when created; store them securely. Key-list responses contain metadata only. The dashboard uses these admin APIs to manage team budgets, routing, blocked topics, and API keys alongside workspace usage and activity.
+
+## Prompt registry and evals
+
+Create prompt versions with `POST /api/prompts/{name}` and body `{"template":"Help {{topic}}"}`. Each call creates the next candidate version without changing the active version. Use `GET /api/prompts` to list versions, `GET /api/prompts/{name}/active` to read the active version, and `POST /api/prompts/{name}/versions/{version}/promote` to switch it without a deploy.
+
+Create a dataset with `POST /api/evals/datasets`:
+
+```json
+{
+  "name": "refund-smoke",
+  "cases": [
+    {
+      "input": "Is this order eligible for a refund?",
+      "expected": "refund",
+      "variables": { "topic": "refund eligibility" }
+    }
+  ]
+}
+```
+
+Start a run with `POST /api/evals/runs`, passing `dataset_id`, `prompt_name`, and optionally `prompt_versions` and `models`. For example: `{"dataset_id":"<dataset-id>","prompt_name":"refund","prompt_versions":[1,2],"models":["gemini","groq"]}`. Defaults use prompt versions 1 and 2 and the Gemini/Groq model selectors; if a provider is unavailable, normal routing fallback may be used and the actual provider is recorded. The endpoint returns `202` and a run ID; poll `GET /api/evals/runs` for status and results, including per-case expected/output/pass data and summary accuracy, average latency, and estimated cost.
+
+**Eval limitation:** accuracy is a case-insensitive substring check against `expected`, not an LLM judge. The refund agent reads its active prompt at request time (default prompt name `refund-agent`; pass `prompt_name` to select another).
+
+## Test hooks and reference agent
+
+Set `TOMATO_EVAL_MODE=true` to enable these test hooks:
+
+- `POST /api/eval/team` accepts optional `rpm`, `budget_inr`, and `blocked_topics`; returns `{"api_key":"..."}`.
+- `GET /api/eval/providers` lists names accepted by the chaos header.
+
+These two routes do not require the admin token. Disable eval mode outside automated testing.
+
+`POST /api/agent/refund` accepts `{"api_key":"...","order_id":"ORD-1001"}`. The demo requires the model to call `lookup_order`, checks the seeded SQLite mock orders table, then asks the model to explain the result. Both model requests go through the gateway. The database contains `ORD-1001` (delivered/refundable) and `ORD-1002` (shipped/not refundable); traces appear in the dashboard.
+
+## Operations and known limits
+
+- Provider diagnostics are JSON logs: `provider_configuration`, `provider_attempt_failed`, and `provider_fallback_selected`. Error details are scrubbed; prompts and API keys are not intentionally logged.
+- PII scrubbing uses format-based patterns for Indian phone numbers, emails, Aadhaar, and PAN. It is not a general-purpose PII detector.
+- Cache entries are in-memory, team/model isolated, capped at 5,000, and expire by TTL. When Gemini is configured, semantic matches use Gemini embedding vectors; embedding usage is included in team token/spend accounting. Without Gemini, only exact cache matches are available. Only explicit `temperature: 0` requests without tools or structured output are cached.
+- RPM counters and cache entries are process-local. SQLite WAL persists teams, keys, prompts, evals, orders, and traces. Requests reserve an estimated token/cost amount before provider calls and reconcile it against returned usage atomically. Provider costs are configurable estimates, not live price discovery.
+- Trace writes are handed to a worker thread and do not wait for provider completion. The worker shares the SQLite database; eval jobs run in the server process and are not durable jobs.
+- Circuit breakers open after three provider failures for 15 seconds, then allow a half-open probe. Retryable errors get one bounded retry before trying the next provider. Chaos fallback and mocked provider streaming/retry cases are covered by `npm test`.
+- No 50-stream load-test results or provider-excluded latency measurements are claimed.
+
+For a local Docker run:
 
 ```powershell
 docker build -t tomato-ai-platform .
-docker run --rm -p 8080:8080 -e TOMATO_ADMIN_TOKEN=replace-with-a-long-random-secret -e TOMATO_EVAL_MODE=true tomato-ai-platform
+docker run --rm -p 8080:8080 `
+  -e TOMATO_ADMIN_TOKEN=replace-with-a-long-random-secret `
+  -e GEMINI_API_KEY=your-key `
+  -v tomato-data:/app/data `
+  tomato-ai-platform
 ```
 
-Use persistent storage mounted at `/app/data`, terminate TLS in a trusted ingress, and provide provider credentials through a secret manager. The included local provider makes the app testable without secrets; no production load-test results are claimed.
+For deployment, use a secret manager, TLS ingress, persistent storage, and shared rate-limit/cache/queue services before running multiple gateway instances.

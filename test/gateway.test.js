@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const testDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tomato-unit-"));
 process.env.TOMATO_DATA_DIR = testDataDir;
-const { redact, vectorize, similarity, closeDatabase } = require("../server");
+const { redact, vectorize, similarity, validateSchema, closeDatabase } = require("../server");
 
 after(() => {
   closeDatabase();
@@ -24,4 +24,23 @@ test("semantic cache vectors rank identical queries above unrelated text", () =>
   const query = vectorize("refund my delivered order");
   assert.equal(similarity(query, vectorize("refund my delivered order")), 1);
   assert.ok(similarity(query, vectorize("weather forecast for tomorrow")) < 0.92);
+});
+
+test("JSON Schema validation checks nested constraints and rejects extra fields", () => {
+  const schema = { schema: {
+    type: "object",
+    properties: {
+      customer: {
+        type: "object",
+        properties: { email: { type: "string", format: "email" } },
+        required: ["email"],
+        additionalProperties: false
+      }
+    },
+    required: ["customer"],
+    additionalProperties: false
+  } };
+  assert.equal(validateSchema('{"customer":{"email":"person@example.com"}}', schema), null);
+  assert.match(validateSchema('{"customer":{"email":"not-an-email"}}', schema), /email/);
+  assert.match(validateSchema('{"customer":{"email":"person@example.com","extra":true}}', schema), /additional properties/);
 });

@@ -28,6 +28,27 @@ test("translates OpenAI-compatible messages and tool calls to and from Gemini", 
   const provider = http.createServer(async (req, res) => {
     const body = await readJson(req);
     observed.push({ url: req.url, headers: req.headers, body });
+    if (req.url.includes(":streamGenerateContent?alt=sse")) {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write(`data: ${JSON.stringify({ candidates: [{ content: { parts: [{ text: "stream-" }] } }] })}\n\n`);
+      setTimeout(() => {
+        res.write(`data: ${JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "works" }] } }],
+          usageMetadata: { promptTokenCount: 5, candidatesTokenCount: 2 }
+        })}\n\n`);
+        res.end();
+      }, 100);
+      return;
+    }
+    if (body.generationConfig && body.generationConfig.responseMimeType === "application/json") {
+      const repairing = JSON.stringify(body.systemInstruction || {}).includes("Repair the previous output");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        candidates: [{ content: { role: "model", parts: [{ text: repairing ? "{\"ok\":true}" : "{\"ok\":\"wrong\"}" }] } }],
+        usageMetadata: { promptTokenCount: 31, candidatesTokenCount: 9 }
+      }));
+      return;
+    }
     const userText = JSON.stringify(body.contents || []);
     if (userText.includes("force-provider-failure")) {
       res.writeHead(400, { "content-type": "application/json" });
@@ -137,7 +158,9 @@ test("translates OpenAI-compatible messages and tool calls to and from Gemini", 
       model: "auto",
       messages: [
         { role: "assistant", content: null, tool_calls: [{
-          id: "call_1", type: "function", function: { name: "lookup_order", arguments: "{\"order_id\":\"ORD-1001\"}" }
+          id: "call_1", type: "function", function: {
+            name: "lookup_order", arguments: "{\"order_id\":\"ORD-1001\",\"phone\":\"9876543210\"}"
+          }
         }] },
         { role: "tool", tool_call_id: "call_1", content: "{\"status\":\"delivered\",\"refundable\":true}" },
         { role: "user", content: "Explain the result." }
@@ -146,10 +169,98 @@ test("translates OpenAI-compatible messages and tool calls to and from Gemini", 
     assert.equal(second.status, 200);
     assert.equal(second.body.choices[0].message.content, "The order is eligible for a refund.");
     assert.deepEqual(observed[1].body.contents, [
-      { role: "model", parts: [{ functionCall: { name: "lookup_order", args: { order_id: "ORD-1001" } } }] },
+      { role: "model", parts: [{ functionCall: { name: "lookup_order", args: {
+        order_id: "ORD-1001", phone: "[REDACTED_PHONE]"
+      } } }] },
       { role: "user", parts: [{ functionResponse: { name: "lookup_order", response: { status: "delivered", refundable: true } } }] },
       { role: "user", parts: [{ text: "Explain the result." }] }
     ]);
+
+    const unknownModel = await request({
+      model: "model-not-configured-by-tomato",
+      messages: [{ role: "user", content: "Use the team's routing policy." }]
+    });
+    assert.equal(unknownModel.status, 200);
+    assert.equal(unknownModel.provider, "gemini");
+    assert.equal(unknownModel.body.model, "gemini-test-model");
+    assert.match(observed[2].url, /\/models\/gemini-test-model:generateContent$/);
+
+    const explicitLocal = await request({
+      model: "local",
+      messages: [{ role: "user", content: "Use the local provider." }]
+    });
+    assert.equal(explicitLocal.status, 200);
+    assert.equal(explicitLocal.provider, "local");
+    assert.equal(explicitLocal.body.model, "tomato-local");
+
+    const pii = await request({
+      model: "auto",
+      messages: [{ role: "user", content: "Phone 9876543210, email test@example.com, Aadhaar 234567890123, PAN ABCDE1234F." }]
+    });
+    assert.equal(pii.status, 200, JSON.stringify(pii.body));
+    const providerPiiPayload = JSON.stringify(observed[3].body.contents);
+    assert.doesNotMatch(providerPiiPayload, /9876543210|test@example\.com|234567890123|ABCDE1234F/);
+    assert.match(providerPiiPayload, /\[REDACTED_PHONE\]/);
+    assert.match(providerPiiPayload, /\[REDACTED_EMAIL\]/);
+    assert.match(providerPiiPayload, /\[REDACTED_AADHAAR\]/);
+    assert.match(providerPiiPayload, /\[REDACTED_PAN\]/);
+
+    const streamed = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "auto",
+        messages: [{ role: "user", content: "Return a true stream." }],
+        stream: true,
+        stream_options: { include_usage: true }
+      })
+    });
+    assert.equal(streamed.status, 200, await streamed.clone().text());
+    assert.equal(streamed.headers.get("x-tomato-provider"), "gemini");
+    const streamReader = streamed.body.getReader();
+    const decoder = new TextDecoder();
+    const firstChunk = await streamReader.read();
+    assert.match(decoder.decode(firstChunk.value), /stream-/);
+    let remaining = "";
+    while (true) {
+      const { value, done } = await streamReader.read();
+      if (done) break;
+      remaining += decoder.decode(value);
+    }
+    assert.match(remaining, /works/);
+    assert.match(remaining, /"prompt_tokens":5/);
+    assert.match(remaining, /data: \[DONE\]/);
+    assert.ok(observed.some(request => request.url.includes(":streamGenerateContent?alt=sse")));
+
+    const repaired = await request({
+      model: "auto",
+      messages: [{ role: "user", content: "Return a valid JSON object." }],
+      response_format: { type: "json_schema", json_schema: {
+        name: "result",
+        schema: {
+          type: "object",
+          properties: { ok: { type: "boolean" } },
+          required: ["ok"],
+          additionalProperties: false
+        }
+      } }
+    });
+    assert.equal(repaired.status, 200);
+    assert.deepEqual(JSON.parse(repaired.body.choices[0].message.content), { ok: true });
+    assert.equal(repaired.body.usage.prompt_tokens, 62);
+    assert.equal(repaired.body.usage.completion_tokens, 18);
+
+    const chaosResponse = await fetch(`${baseUrl}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${apiKey}`,
+        "content-type": "application/json",
+        "x-tomato-chaos": "fail-provider=gemini"
+      },
+      body: JSON.stringify({ model: "auto", messages: [{ role: "user", content: "Exercise provider chaos fallback." }] })
+    });
+    assert.equal(chaosResponse.status, 200);
+    assert.equal(chaosResponse.headers.get("x-tomato-provider"), "local");
 
     const fallback = await request({
       model: "auto",

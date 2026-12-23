@@ -4,19 +4,37 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { Worker } = require("node:worker_threads");
+const Ajv = require("ajv");
+const addFormats = require("ajv-formats");
 
-const PORT = Number(process.env.PORT || 8080);
+function numericEnv(name, fallback, minimum, maximum = Infinity, integer = false) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < minimum || value > maximum || (integer && !Number.isInteger(value))) {
+    throw new Error(`${name} must be ${integer ? "an integer" : "a number"} between ${minimum} and ${maximum}`);
+  }
+  return value;
+}
+
+const PORT = numericEnv("PORT", 8080, 0, 65535, true);
 const DATA_DIR = path.resolve(process.env.TOMATO_DATA_DIR || "./data");
 const EVAL_MODE = process.env.TOMATO_EVAL_MODE === "true";
 const ADMIN_TOKEN = process.env.TOMATO_ADMIN_TOKEN || "";
-const CACHE_THRESHOLD = Number(process.env.TOMATO_CACHE_THRESHOLD || 0.92);
-const CACHE_TTL_MS = Number(process.env.TOMATO_CACHE_TTL_SECONDS || 300) * 1000;
+const CACHE_THRESHOLD = numericEnv("TOMATO_CACHE_THRESHOLD", 0.92, 0, 1);
+const CACHE_TTL_MS = numericEnv("TOMATO_CACHE_TTL_SECONDS", 300, 1) * 1000;
+const GEMINI_EMBEDDING_MODEL = process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001";
+const GEMINI_EMBEDDING_COST = numericEnv("GEMINI_EMBEDDING_COST_PER_1K_TOKENS_INR", 0.02, 0);
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 fs.mkdirSync(DATA_DIR, { recursive: true });
 
 const db = new DatabaseSync(path.join(DATA_DIR, "tomato.sqlite"));
+const ajv = new Ajv({ allErrors: true, strict: false });
+addFormats(ajv);
+const schemaValidators = new Map();
 db.exec(`
   PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
   CREATE TABLE IF NOT EXISTS teams (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, rpm INTEGER NOT NULL DEFAULT 60,
     budget_inr REAL NOT NULL DEFAULT 1000, spent_inr REAL NOT NULL DEFAULT 0,
@@ -25,7 +43,7 @@ db.exec(`
     created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS api_keys (
-    key_hash TEXT PRIMARY KEY, team_id TEXT NOT NULL, label TEXT NOT NULL,
+    id TEXT NOT NULL UNIQUE, key_hash TEXT PRIMARY KEY, team_id TEXT NOT NULL, label TEXT NOT NULL,
     created_at TEXT NOT NULL, FOREIGN KEY(team_id) REFERENCES teams(id)
   );
   CREATE TABLE IF NOT EXISTS prompts (
@@ -44,11 +62,28 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS traces (
     id TEXT PRIMARY KEY, team_id TEXT NOT NULL, route TEXT, provider TEXT,
     prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL,
+    embedding_tokens INTEGER NOT NULL DEFAULT 0,
     cost_inr REAL NOT NULL, latency_ms INTEGER NOT NULL, cache_hit INTEGER NOT NULL,
     fallback INTEGER NOT NULL, status INTEGER NOT NULL, created_at TEXT NOT NULL,
     FOREIGN KEY(team_id) REFERENCES teams(id)
   );
+  CREATE TABLE IF NOT EXISTS orders (
+    id TEXT PRIMARY KEY, status TEXT NOT NULL, amount_inr REAL NOT NULL,
+    refundable INTEGER NOT NULL
+  );
+  INSERT OR IGNORE INTO orders (id, status, amount_inr, refundable)
+    VALUES ('ORD-1001', 'delivered', 1299, 1), ('ORD-1002', 'shipped', 899, 0);
 `);
+const apiKeyColumns = new Set(db.prepare("PRAGMA table_info(api_keys)").all().map(column => column.name));
+if (!apiKeyColumns.has("id")) {
+  db.exec("ALTER TABLE api_keys ADD COLUMN id TEXT");
+  const keysWithoutId = db.prepare("SELECT key_hash FROM api_keys WHERE id IS NULL").all();
+  const updateKeyId = db.prepare("UPDATE api_keys SET id = ? WHERE key_hash = ?");
+  for (const key of keysWithoutId) updateKeyId.run(crypto.randomUUID(), key.key_hash);
+}
+db.exec("CREATE UNIQUE INDEX IF NOT EXISTS api_keys_id_idx ON api_keys(id)");
+const traceColumns = new Set(db.prepare("PRAGMA table_info(traces)").all().map(column => column.name));
+if (!traceColumns.has("embedding_tokens")) db.exec("ALTER TABLE traces ADD COLUMN embedding_tokens INTEGER NOT NULL DEFAULT 0");
 const teamColumns = new Set(db.prepare("PRAGMA table_info(teams)").all().map(column => column.name));
 if (!teamColumns.has("token_budget")) db.exec("ALTER TABLE teams ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 100000");
 if (!teamColumns.has("tokens_used")) db.exec("ALTER TABLE teams ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0");
@@ -63,7 +98,7 @@ const providers = [
     baseUrl: process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta",
     apiKey: process.env.GEMINI_API_KEY || "",
     model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
-    cost: 0.1,
+    cost: numericEnv("GEMINI_COST_PER_1K_TOKENS_INR", 0.1, 0),
     quality: 0.93
   },
   {
@@ -71,15 +106,16 @@ const providers = [
     baseUrl: process.env.GROQ_BASE_URL || "https://api.groq.com/openai/v1",
     apiKey: process.env.GROQ_API_KEY || "",
     model: process.env.GROQ_MODEL || "openai/gpt-oss-120b",
-    cost: 0.08,
+    cost: numericEnv("GROQ_COST_PER_1K_TOKENS_INR", 0.08, 0),
     quality: 0.83
   },
   { name: "local", baseUrl: "", apiKey: "", model: "tomato-local", cost: 0.01, quality: 0.4, local: true },
   { name: "local-safe", baseUrl: "", apiKey: "", model: "tomato-local-safe", cost: 0.01, quality: 0.3, local: true }
 ];
+const chaosProviderNames = new Set(providers.filter(provider => provider.name !== "local-safe").map(provider => provider.name));
 
 const counters = new Map();
-const breakers = new Map(providers.map(p => [p.name, { failures: 0, openUntil: 0 }]));
+const breakers = new Map(providers.map(p => [p.name, { failures: 0, openUntil: 0, halfOpen: false }]));
 const cacheEntries = [];
 const traceQueue = [];
 let drainingTraces = false;
@@ -87,9 +123,9 @@ let traceWorker = null;
 let gatewayUrl = "";
 
 const insertTrace = db.prepare(`
-  INSERT INTO traces (id, team_id, route, provider, prompt_tokens, completion_tokens,
+  INSERT INTO traces (id, team_id, route, provider, prompt_tokens, completion_tokens, embedding_tokens,
     cost_inr, latency_ms, cache_hit, fallback, status, created_at)
-  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `);
 const getTeam = db.prepare("SELECT * FROM teams WHERE id = ?");
 const teamForKey = db.prepare(`
@@ -160,6 +196,7 @@ function cleanMessages(messages) {
         ? { ...part, text: redact(part.text) } : part);
     }
     if (typeof copy.name === "string") copy.name = redact(copy.name);
+    if (Array.isArray(copy.tool_calls)) copy.tool_calls = redactStrings(copy.tool_calls);
     return copy;
   });
 }
@@ -196,24 +233,94 @@ function vectorize(text) {
 
 function similarity(left, right) {
   let score = 0;
+  if (Array.isArray(left) && Array.isArray(right)) {
+    let leftNorm = 0;
+    let rightNorm = 0;
+    for (let index = 0; index < Math.min(left.length, right.length); index++) {
+      score += left[index] * right[index];
+      leftNorm += left[index] * left[index];
+      rightNorm += right[index] * right[index];
+    }
+    const denominator = Math.sqrt(leftNorm * rightNorm);
+    return denominator ? score / denominator : 0;
+  }
   for (const [key, value] of left) score += value * (right.get(key) || 0);
   return score;
 }
 
-function makeCacheKey(teamId, request) {
+async function embedText(text) {
+  const provider = providers.find(candidate => candidate.name === "gemini");
+  if (!provider.apiKey) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 5000);
+  try {
+    const response = await fetch(`${provider.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(
+      GEMINI_EMBEDDING_MODEL
+    )}:embedContent`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": provider.apiKey },
+      body: JSON.stringify({
+        model: `models/${GEMINI_EMBEDDING_MODEL}`,
+        content: { parts: [{ text }] }
+      }),
+      signal: controller.signal
+    });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw Object.assign(new Error(result.error && result.error.message || `Embedding API returned HTTP ${response.status}`), {
+        status: response.status
+      });
+    }
+    const values = result.embedding && result.embedding.values;
+    if (!Array.isArray(values) || !values.length || values.some(value => !Number.isFinite(value))) {
+      throw new Error("Embedding API returned an invalid vector");
+    }
+    return {
+      vector: values,
+      tokens: Number(result.usageMetadata && result.usageMetadata.promptTokenCount) || countTokens(text)
+    };
+  } catch (error) {
+    logProviderEvent("semantic_cache_embedding_failed", {
+      provider: "gemini",
+      http_status: error.status || null,
+      message: safeProviderError(error, provider)
+    });
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function cacheOptionsKey(request, policy) {
+  const options = {
+    policy,
+    model: request.model === "auto" ? "auto" : request.model,
+    temperature: request.temperature ?? 0,
+    max_tokens: request.max_tokens ?? null,
+    top_p: request.top_p ?? null,
+    stop: request.stop ?? null,
+    presence_penalty: request.presence_penalty ?? null,
+    frequency_penalty: request.frequency_penalty ?? null,
+    seed: request.seed ?? null,
+    n: request.n ?? 1
+  };
+  return crypto.createHash("sha256").update(JSON.stringify(options)).digest("hex");
+}
+
+function makeCacheKey(teamId, request, policy) {
   const normalized = {
     teamId,
     messages: request.messages,
     tools: request.tools || null,
     schema: request.response_format || null,
-    model: request.model === "auto" ? "auto" : request.model,
-    temperature: request.temperature ?? 0
+    options: cacheOptionsKey(request, policy)
   };
   return crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
 }
 
-function getCached(teamId, request, query) {
-  const exactKey = makeCacheKey(teamId, request);
+function getCached(teamId, request, query, policy) {
+  const exactKey = makeCacheKey(teamId, request, policy);
+  const optionsKey = cacheOptionsKey(request, policy);
   const currentTime = Date.now();
   for (let i = cacheEntries.length - 1; i >= 0; i--) {
     const entry = cacheEntries[i];
@@ -221,8 +328,9 @@ function getCached(teamId, request, query) {
       cacheEntries.splice(i, 1);
       continue;
     }
-    if (entry.teamId !== teamId || entry.model !== (request.model === "auto" ? "auto" : request.model)) continue;
-    if (entry.key === exactKey || (request.temperature === 0 && !request.tools && !request.response_format &&
+    if (entry.teamId !== teamId || entry.model !== (request.model === "auto" ? "auto" : request.model) ||
+      entry.optionsKey !== optionsKey) continue;
+    if (entry.key === exactKey || (query && entry.vector && request.temperature === 0 && !request.tools && !request.response_format &&
       similarity(entry.vector, query) >= CACHE_THRESHOLD)) {
       return entry.value;
     }
@@ -230,11 +338,12 @@ function getCached(teamId, request, query) {
   return null;
 }
 
-function setCached(teamId, request, query, value) {
+function setCached(teamId, request, query, value, policy) {
   cacheEntries.push({
     teamId,
     model: request.model === "auto" ? "auto" : request.model,
-    key: makeCacheKey(teamId, request),
+    optionsKey: cacheOptionsKey(request, policy),
+    key: makeCacheKey(teamId, request, policy),
     vector: query,
     value,
     expiresAt: Date.now() + CACHE_TTL_MS
@@ -248,7 +357,9 @@ function routeProviders(policy, requestedModel) {
   else if (policy === "best-quality") configured.sort((a, b) => b.quality - a.quality);
   else configured.sort((a, b) => a.cost - b.cost);
   if (requestedModel && requestedModel !== "auto") {
-    const namedIndex = configured.findIndex(p => p.name === requestedModel);
+    const localProvider = providers.find(p => p.local && (p.name === requestedModel || p.model === requestedModel));
+    if (localProvider) return [localProvider, ...providers.filter(p => p.local && p !== localProvider)];
+    const namedIndex = configured.findIndex(p => p.name === requestedModel || p.model === requestedModel);
     if (namedIndex > 0) configured.unshift(...configured.splice(namedIndex, 1));
   }
   return [...configured, ...providers.filter(p => p.local)];
@@ -256,12 +367,19 @@ function routeProviders(policy, requestedModel) {
 
 function parseChaos(req) {
   const match = /^fail-provider=([a-z0-9_-]+)$/i.exec(req.headers["x-tomato-chaos"] || "");
-  return match ? match[1].toLowerCase() : "";
+  const providerName = match ? match[1].toLowerCase() : "";
+  return chaosProviderNames.has(providerName) ? providerName : "";
 }
 
 function breakerAvailable(providerName) {
   const state = breakers.get(providerName);
-  return !state || state.openUntil <= Date.now();
+  if (!state) return true;
+  if (state.openUntil > Date.now()) return false;
+  if (state.openUntil > 0) {
+    if (state.halfOpen) return false;
+    state.halfOpen = true;
+  }
+  return true;
 }
 
 function recordProviderSuccess(providerName) {
@@ -269,14 +387,17 @@ function recordProviderSuccess(providerName) {
   if (state) {
     state.failures = 0;
     state.openUntil = 0;
+    state.halfOpen = false;
   }
 }
 
 function recordProviderFailure(providerName) {
   const state = breakers.get(providerName);
   if (!state) return;
+  const failedProbe = state.halfOpen;
+  state.halfOpen = false;
   state.failures += 1;
-  if (state.failures >= 3) {
+  if (failedProbe || state.failures >= 3) {
     state.openUntil = Date.now() + 15000;
     state.failures = 0;
   }
@@ -325,7 +446,40 @@ function localCompletion(request) {
   };
 }
 
-async function callProvider(provider, request, outputRepair) {
+async function forEachSseEvent(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let dataLines = [];
+  const dispatch = async () => {
+    if (!dataLines.length) return;
+    const data = dataLines.join("\n");
+    dataLines = [];
+    if (data === "[DONE]") return;
+    let event;
+    try {
+      event = JSON.parse(data);
+    } catch {
+      throw Object.assign(new Error("Provider returned malformed SSE JSON"), { status: 502, retryable: true });
+    }
+    await onEvent(event);
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value || new Uint8Array(), { stream: !done });
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() || "";
+    for (const line of lines) {
+      if (!line) await dispatch();
+      else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+    }
+    if (done) break;
+  }
+  if (buffer.startsWith("data:")) dataLines.push(buffer.slice(5).trimStart());
+  await dispatch();
+}
+
+async function callProvider(provider, request, outputRepair, onDelta = null) {
   if (provider.local) return localCompletion(request);
   const messages = outputRepair
     ? [...request.messages, { role: "system", content: "Return only valid JSON matching the requested JSON schema." }]
@@ -419,21 +573,60 @@ async function callProvider(provider, request, outputRepair) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 12000);
     try {
-      const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(
-        request.model && request.model !== "auto" && request.model !== provider.name ? request.model : provider.model
-      )}:generateContent`;
+      const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(provider.model)}:${
+        onDelta ? "streamGenerateContent?alt=sse" : "generateContent"}`;
       const response = await fetch(endpoint, {
         method: "POST",
         headers: { "content-type": "application/json", "x-goog-api-key": provider.apiKey },
         body: JSON.stringify(payload),
         signal: controller.signal
       });
+      if (!response.ok) {
+        const errorResult = await response.json().catch(() => ({}));
+        throw Object.assign(new Error(errorResult.error && errorResult.error.message || `Gemini returned HTTP ${response.status}`), {
+          status: response.status,
+          providerCode: errorResult.error && (errorResult.error.status || errorResult.error.code),
+          retryable: response.status === 429 || response.status >= 500
+        });
+      }
+      if (onDelta) {
+        let content = "";
+        const toolCalls = [];
+        let usageMetadata = null;
+        await forEachSseEvent(response, async event => {
+          usageMetadata = event.usageMetadata || usageMetadata;
+          const parts = event.candidates && event.candidates[0] && event.candidates[0].content &&
+            event.candidates[0].content.parts || [];
+          for (const part of parts) {
+            if (typeof part.text === "string") {
+              content += part.text;
+              await onDelta({ content: part.text }, provider);
+            }
+            if (part.functionCall && part.functionCall.name) {
+              const index = toolCalls.length;
+              const toolCall = {
+                id: `call_${crypto.randomBytes(5).toString("hex")}`,
+                type: "function",
+                function: {
+                  name: part.functionCall.name,
+                  arguments: JSON.stringify(part.functionCall.args || {})
+                }
+              };
+              toolCalls.push(toolCall);
+              await onDelta({ tool_calls: [{ index, ...toolCall }] }, provider);
+            }
+          }
+        });
+        const promptTokens = Number(usageMetadata && usageMetadata.promptTokenCount) ||
+          countTokens(messageText(messages));
+        const completionTokens = Number(usageMetadata && usageMetadata.candidatesTokenCount) ||
+          countTokens(content);
+        return {
+          message: { role: "assistant", content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
+          usage: { prompt_tokens: promptTokens, completion_tokens: completionTokens }
+        };
+      }
       const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw Object.assign(new Error(result.error && result.error.message || `Gemini returned HTTP ${response.status}`), {
-        status: response.status,
-        providerCode: result.error && (result.error.status || result.error.code),
-        retryable: response.status === 429 || response.status >= 500
-      });
       const candidate = result.candidates && result.candidates[0];
       if (!candidate || !candidate.content || !Array.isArray(candidate.content.parts)) {
         throw Object.assign(new Error("Gemini returned no completion candidate"), { retryable: false });
@@ -461,13 +654,14 @@ async function callProvider(provider, request, outputRepair) {
   }
 
   const payload = {
-    model: request.model && request.model !== "auto" && request.model !== provider.name ? request.model : provider.model,
+    model: provider.model,
     messages,
-    stream: false
+    stream: Boolean(onDelta)
   };
   for (const key of ["temperature", "max_tokens", "tools", "tool_choice", "response_format"]) {
     if (request[key] !== undefined) payload[key] = request[key];
   }
+  if (onDelta) payload.stream_options = { include_usage: true };
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 12000);
   try {
@@ -477,12 +671,55 @@ async function callProvider(provider, request, outputRepair) {
       body: JSON.stringify(payload),
       signal: controller.signal
     });
+    if (!response.ok) {
+      const errorResult = await response.json().catch(() => ({}));
+      throw Object.assign(new Error(errorResult.error && errorResult.error.message || `Provider returned HTTP ${response.status}`), {
+        status: response.status,
+        providerCode: errorResult.error && (errorResult.error.code || errorResult.error.type),
+        retryable: response.status === 429 || response.status >= 500
+      });
+    }
+    if (onDelta) {
+      let content = "";
+      const toolCalls = [];
+      let usage = null;
+      let finishReason = null;
+      await forEachSseEvent(response, async event => {
+        if (event.usage) usage = event.usage;
+        const choice = event.choices && event.choices[0];
+        if (!choice) return;
+        const delta = choice.delta || {};
+        if (typeof delta.content === "string") content += delta.content;
+        if (Array.isArray(delta.tool_calls)) {
+          for (const part of delta.tool_calls) {
+            const index = Number(part.index) || 0;
+            const current = toolCalls[index] || {
+              id: part.id || `call_${crypto.randomBytes(5).toString("hex")}`,
+              type: part.type || "function",
+              function: { name: "", arguments: "" }
+            };
+            if (part.id) current.id = part.id;
+            if (part.type) current.type = part.type;
+            if (part.function && part.function.name) current.function.name += part.function.name;
+            if (part.function && part.function.arguments) current.function.arguments += part.function.arguments;
+            toolCalls[index] = current;
+          }
+        }
+        if (choice.finish_reason) finishReason = choice.finish_reason;
+        if (delta.content !== undefined || delta.tool_calls !== undefined || delta.role !== undefined) {
+          await onDelta(delta, provider);
+        }
+      });
+      return {
+        message: { role: "assistant", content: content || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
+        usage: {
+          prompt_tokens: Number(usage && usage.prompt_tokens) || countTokens(messageText(messages)),
+          completion_tokens: Number(usage && usage.completion_tokens) || countTokens(content)
+        },
+        finishReason
+      };
+    }
     const result = await response.json().catch(() => ({}));
-    if (!response.ok) throw Object.assign(new Error(result.error && result.error.message || `Provider returned HTTP ${response.status}`), {
-      status: response.status,
-      providerCode: result.error && (result.error.code || result.error.type),
-      retryable: response.status === 429 || response.status >= 500
-    });
     const choice = result.choices && result.choices[0];
     if (!choice || !choice.message) throw new Error("Provider returned no completion choice");
     return {
@@ -508,26 +745,26 @@ function validateSchema(value, schema) {
   } catch {
     return "Output is not valid JSON";
   }
-  const rules = schema.schema;
-  if (rules.type === "object" && (parsed === null || Array.isArray(parsed) || typeof parsed !== "object")) return "Expected an object";
-  if (rules.type === "array" && !Array.isArray(parsed)) return "Expected an array";
-  if (rules.type === "string" && typeof parsed !== "string") return "Expected a string";
-  if (rules.type === "number" && typeof parsed !== "number") return "Expected a number";
-  for (const key of rules.required || []) {
-    if (!(key in parsed)) return `Missing required property: ${key}`;
-  }
-  if (rules.type === "object" && rules.properties) {
-    for (const [key, property] of Object.entries(rules.properties)) {
-      if (parsed[key] !== undefined && property.type && typeof parsed[key] !== property.type &&
-        !(property.type === "integer" && Number.isInteger(parsed[key]))) return `Invalid type for property: ${key}`;
+  const cacheKey = JSON.stringify(schema.schema);
+  let validator = schemaValidators.get(cacheKey);
+  try {
+    if (!validator) {
+      validator = ajv.compile(schema.schema);
+      schemaValidators.set(cacheKey, validator);
+      if (schemaValidators.size > 100) schemaValidators.delete(schemaValidators.keys().next().value);
     }
+  } catch (error) {
+    return `Invalid JSON Schema: ${error.message}`;
   }
-  return null;
+  if (validator(parsed)) return null;
+  return validator.errors.map(issue =>
+    `${issue.instancePath || "Output"} ${issue.message || "does not match the schema"}`).join("; ");
 }
 
 function pushTrace(trace) {
-  if (traceWorker) traceWorker.postMessage(trace);
-  else traceQueue.push(trace);
+  const record = { embeddingTokens: 0, ...trace };
+  if (traceWorker) traceWorker.postMessage(record);
+  else traceQueue.push(record);
 }
 
 function drainTraces() {
@@ -536,7 +773,7 @@ function drainTraces() {
   try {
     while (traceQueue.length) {
       const t = traceQueue.shift();
-      insertTrace.run(t.id, t.teamId, t.route, t.provider, t.promptTokens, t.completionTokens,
+      insertTrace.run(t.id, t.teamId, t.route, t.provider, t.promptTokens, t.completionTokens, t.embeddingTokens || 0,
         t.costInr, t.latencyMs, t.cacheHit ? 1 : 0, t.fallback ? 1 : 0, t.status, t.createdAt);
     }
   } finally {
@@ -546,6 +783,63 @@ function drainTraces() {
 
 function estimateCost(provider, usage) {
   return (usage.prompt_tokens + usage.completion_tokens) * provider.cost / 1000;
+}
+
+function reserveStreamingBudget(team, request, explicitMaxTokens = true) {
+  const prompt = messageText(cleanMessages(request.messages || []));
+  const estimatedPromptTokens = Math.max(countTokens(prompt), Math.ceil(prompt.length / 2) + 32);
+  const candidates = routeProviders(team.policy, request.model);
+  const highestRate = Math.max(...candidates.map(provider => provider.cost));
+  const current = getTeam.get(team.id);
+  if (!current) throw Object.assign(new Error("Team not found"), { status: 401, code: "invalid_team" });
+  const tokenCapacity = current.token_budget - current.tokens_used - estimatedPromptTokens;
+  const spendCapacity = highestRate > 0
+    ? Math.floor((current.budget_inr - current.spent_inr) * 1000 / highestRate) - estimatedPromptTokens
+    : Infinity;
+  const outputCapacity = Math.floor(Math.min(tokenCapacity, spendCapacity));
+  if (outputCapacity < 1 || (explicitMaxTokens && request.max_tokens > outputCapacity)) {
+    const tokenLimit = tokenCapacity < 1 || (explicitMaxTokens && request.max_tokens > tokenCapacity);
+    throw Object.assign(new Error(tokenLimit ? "Team token budget cannot cover the request reservation" :
+      "Team budget cannot cover the request reservation"), {
+      status: 429, code: tokenLimit ? "token_budget_exceeded" : "budget_exceeded"
+    });
+  }
+  if (!explicitMaxTokens) request.max_tokens = Math.min(request.max_tokens, outputCapacity);
+  const reservedTokens = estimatedPromptTokens + request.max_tokens;
+  const reservedCost = reservedTokens * highestRate / 1000;
+  const update = db.prepare(`UPDATE teams SET spent_inr = spent_inr + ?, tokens_used = tokens_used + ?
+    WHERE id = ? AND spent_inr + ? <= budget_inr AND tokens_used + ? <= token_budget`)
+    .run(reservedCost, reservedTokens, team.id, reservedCost, reservedTokens);
+  if (update.changes !== 1) {
+    const current = getTeam.get(team.id);
+    const tokenLimit = current && current.tokens_used + reservedTokens > current.token_budget;
+    throw Object.assign(new Error(tokenLimit ? "Team token budget cannot cover the stream reservation" :
+      "Team budget cannot cover the stream reservation"), {
+      status: 429, code: tokenLimit ? "token_budget_exceeded" : "budget_exceeded"
+    });
+  }
+  return { reservedCost, reservedTokens, settled: false, released: false };
+}
+
+function releaseStreamingBudget(teamId, reservation) {
+  if (!reservation || reservation.settled || reservation.released) return;
+  db.prepare("UPDATE teams SET spent_inr = spent_inr - ?, tokens_used = tokens_used - ? WHERE id = ?")
+    .run(reservation.reservedCost, reservation.reservedTokens, teamId);
+  reservation.released = true;
+}
+
+function settleStreamingBudget(teamId, reservation, cost, tokens) {
+  const costDelta = cost - reservation.reservedCost;
+  const tokenDelta = tokens - reservation.reservedTokens;
+  const update = db.prepare(`UPDATE teams SET spent_inr = spent_inr + ?, tokens_used = tokens_used + ?
+    WHERE id = ? AND spent_inr + ? <= budget_inr AND tokens_used + ? <= token_budget`)
+    .run(costDelta, tokenDelta, teamId, costDelta, tokenDelta);
+  if (update.changes === 1) {
+    reservation.settled = true;
+    return true;
+  }
+  releaseStreamingBudget(teamId, reservation);
+  return false;
 }
 
 function rpmAllowed(team) {
@@ -586,26 +880,91 @@ async function runCompletion(req, team, body, options = {}) {
   }
 
   const request = { ...body, messages: safeMessages, tools: body.tools ? redactStrings(body.tools) : undefined };
-  const query = vectorize(messageText(safeMessages));
   const cacheable = !body.stream && !body.tools && !body.response_format && body.temperature === 0;
-  if (cacheable && !options.bypassCache) {
-    const cached = getCached(team.id, request, query);
+  const cacheEnabled = cacheable && !options.bypassCache;
+  const exactCached = cacheEnabled ? getCached(team.id, request, null, team.policy) : null;
+  if (cacheEnabled && !exactCached && !options.noTrace) {
+    const current = getTeam.get(team.id);
+    if (current && (current.tokens_used >= current.token_budget || current.spent_inr >= current.budget_inr)) {
+      const tokenLimit = current.tokens_used >= current.token_budget;
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+        promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: Date.now() - started,
+        cacheHit: false, fallback: false, status: 429, createdAt: now() });
+      throw Object.assign(new Error(tokenLimit ? "Team token budget exhausted" : "Team budget exhausted"), {
+        status: 429, code: tokenLimit ? "token_budget_exceeded" : "budget_exceeded"
+      });
+    }
+  }
+  const embedding = cacheEnabled && !exactCached ? await embedText(messageText(safeMessages)) : null;
+  const query = embedding && embedding.vector;
+  const embeddingTokens = embedding ? embedding.tokens : 0;
+  const embeddingCost = embeddingTokens
+    ? embeddingTokens * GEMINI_EMBEDDING_COST / 1000
+    : 0;
+  if (embeddingTokens) {
+    const charged = db.prepare(`UPDATE teams SET spent_inr = spent_inr + ?, tokens_used = tokens_used + ?
+      WHERE id = ? AND spent_inr + ? <= budget_inr AND tokens_used + ? <= token_budget`)
+      .run(embeddingCost, embeddingTokens, team.id, embeddingCost, embeddingTokens).changes === 1;
+    if (!charged) {
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: "gemini",
+        promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: 0,
+        latencyMs: Date.now() - started, cacheHit: false, fallback: false, status: 429, createdAt: now() });
+      const current = getTeam.get(team.id);
+      const tokenLimit = current && current.tokens_used + embeddingTokens > current.token_budget;
+      throw Object.assign(new Error(tokenLimit ? "Team token budget exhausted" : "Team budget exhausted"), {
+        status: 429, code: tokenLimit ? "token_budget_exceeded" : "budget_exceeded"
+      });
+    }
+  }
+  if (cacheEnabled) {
+    const cached = exactCached || getCached(team.id, request, query, team.policy);
     if (cached) {
       trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: cached.provider,
-        promptTokens: cached.usage.prompt_tokens, completionTokens: cached.usage.completion_tokens,
-        costInr: 0, latencyMs: Date.now() - started, cacheHit: true, fallback: false, status: 200, createdAt: now() });
+        promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: embeddingCost,
+        latencyMs: Date.now() - started, cacheHit: true, fallback: false, status: 200, createdAt: now() });
       const result = { ...cached.result, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
       return { result, provider: cached.provider, usage: { prompt_tokens: 0, completion_tokens: 0 }, cacheHit: true, latencyMs: Date.now() - started };
     }
   }
 
+  if (!options.noTrace) {
+    const current = getTeam.get(team.id);
+    if (current && (current.tokens_used >= current.token_budget || current.spent_inr >= current.budget_inr)) {
+      const tokenLimit = current.tokens_used >= current.token_budget;
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+        promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: Date.now() - started,
+        cacheHit: false, fallback: false, status: 429, createdAt: now() });
+      throw Object.assign(new Error(tokenLimit ? "Team token budget exhausted" : "Team budget exhausted"), {
+        status: 429, code: tokenLimit ? "token_budget_exceeded" : "budget_exceeded"
+      });
+    }
+  }
+
+  let reservation = options.reservation || null;
+  if (!options.noTrace && !reservation) {
+    request.max_tokens = body.max_tokens === undefined ? 1024 : body.max_tokens;
+    try {
+      reservation = reserveStreamingBudget(team, request, options.explicitMaxTokens);
+    } catch (error) {
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+        promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: embeddingCost,
+        latencyMs: Date.now() - started, cacheHit: false, fallback: false,
+        status: error.status || 500, createdAt: now() });
+      throw error;
+    }
+  }
+
   const chaosProvider = parseChaos(req);
   const candidates = routeProviders(team.policy, body.model);
+  const explicitLocalModel = providers.some(provider => provider.local &&
+    (provider.name === body.model || provider.model === body.model));
   const requestId = options.requestId || crypto.randomUUID();
   let selected = null;
   let output = null;
   let lastError = null;
   let attempted = 0;
+  let streamOutputStarted = false;
+  let streamedText = "";
   const providerFailures = [];
   const breakerSkips = [];
   for (const provider of candidates) {
@@ -625,17 +984,40 @@ async function runCompletion(req, team, body, options = {}) {
         if (chaosProvider === provider.name) {
           throw Object.assign(new Error(`Chaos test forced ${provider.name} to fail`), { status: 503, retryable: true });
         }
-        let candidate = await callProvider(provider, request, false);
+        const streamCallback = options.onDelta && !body.response_format
+          ? (delta, source) => {
+            const hasContent = typeof delta.content === "string" && delta.content.length > 0;
+            const hasToolCall = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+            if (!hasContent && !hasToolCall) return;
+            streamOutputStarted = true;
+            if (typeof delta.content === "string") streamedText += delta.content;
+            for (const toolCall of delta.tool_calls || []) {
+              if (toolCall.function && typeof toolCall.function.arguments === "string") {
+                streamedText += toolCall.function.arguments;
+              }
+            }
+            return options.onDelta(delta, source);
+          }
+          : null;
+        let candidate = await callProvider(provider, request, false, streamCallback);
         const schemaIssue = body.response_format && body.response_format.type === "json_schema"
           ? validateSchema(candidate.message.content, body.response_format.json_schema)
           : null;
         if (schemaIssue) {
-          candidate = await callProvider(provider, {
+          const firstUsage = candidate.usage;
+          const repaired = await callProvider(provider, {
             ...request,
             messages: [...safeMessages, { role: "system", content: `Repair the previous output: ${schemaIssue}. Match the JSON schema exactly.` }]
           }, true);
-          const remainingIssue = validateSchema(candidate.message.content, body.response_format.json_schema);
+          const remainingIssue = validateSchema(repaired.message.content, body.response_format.json_schema);
           if (remainingIssue) throw Object.assign(new Error(`Output did not satisfy JSON schema after repair: ${remainingIssue}`), { status: 502 });
+          candidate = {
+            ...repaired,
+            usage: {
+              prompt_tokens: firstUsage.prompt_tokens + repaired.usage.prompt_tokens,
+              completion_tokens: firstUsage.completion_tokens + repaired.usage.completion_tokens
+            }
+          };
         }
         recordProviderSuccess(provider.name);
         selected = provider;
@@ -654,13 +1036,32 @@ async function runCompletion(req, team, body, options = {}) {
         providerFailures.push(failure);
         if (!options.noTrace) logProviderEvent("provider_attempt_failed", { request_id: requestId, ...failure });
         recordProviderFailure(provider.name);
-        if (error.retryable === false || retry === 1 || chaosProvider === provider.name) break;
+        if (streamOutputStarted) {
+          const fallbackWasUsed = provider.local || providerFailures.some(item => item.provider !== provider.name);
+          const partialUsage = {
+            prompt_tokens: countTokens(messageText(safeMessages)),
+            completion_tokens: countTokens(streamedText)
+          };
+          const partialCost = estimateCost(provider, partialUsage);
+          if (reservation) {
+            settleStreamingBudget(team.id, reservation, partialCost, partialUsage.prompt_tokens + partialUsage.completion_tokens);
+          }
+          trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: provider.name,
+            promptTokens: partialUsage.prompt_tokens, completionTokens: partialUsage.completion_tokens,
+            embeddingTokens, costInr: partialCost + embeddingCost,
+            latencyMs: Date.now() - started, cacheHit: false, fallback: fallbackWasUsed,
+            status: error.status || 502, createdAt: now() });
+          throw error;
+        }
+        const breakerOpen = breakers.has(provider.name) && breakers.get(provider.name).openUntil > Date.now();
+        if (error.retryable === false || retry === 1 || chaosProvider === provider.name || breakerOpen) break;
         await new Promise(resolve => setTimeout(resolve, Math.min(50 * attempted, 200)));
       }
     }
     if (output) break;
   }
   if (!output || !selected) {
+    releaseStreamingBudget(team.id, reservation);
     const status = lastError && lastError.status === 429 ? 429 : 503;
     if (!options.noTrace) logProviderEvent("provider_chain_failed", {
       request_id: requestId,
@@ -671,8 +1072,10 @@ async function runCompletion(req, team, body, options = {}) {
       message: lastError ? safeProviderError(lastError) : "No configured external provider; local fallback unavailable"
     });
     trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
-      promptTokens: countTokens(messageText(safeMessages)), completionTokens: 0, costInr: 0,
-      latencyMs: Date.now() - started, cacheHit: false, fallback: attempted > 1, status, createdAt: now() });
+      promptTokens: countTokens(messageText(safeMessages)), completionTokens: 0,
+      embeddingTokens, costInr: embeddingCost,
+      latencyMs: Date.now() - started, cacheHit: false,
+      fallback: providerFailures.length > 0 || breakerSkips.length > 0, status, createdAt: now() });
     throw Object.assign(new Error(lastError ? lastError.message : "No available LLM provider"), { status, code: "provider_unavailable" });
   }
   if (!options.noTrace && (selected.local || providerFailures.length || breakerSkips.length)) {
@@ -684,41 +1087,47 @@ async function runCompletion(req, team, body, options = {}) {
       skipped_breaker_open: breakerSkips,
       reason: providerFailures.length ? "provider_attempt_failed"
         : breakerSkips.length ? "all_configured_providers_circuit_open"
-          : "no_external_provider_configured"
+         : explicitLocalModel ? "explicit_local_model"
+           : "no_external_provider_configured"
     });
   }
 
+  const fallbackUsed = selected.local || providerFailures.some(failure => failure.provider !== selected.name) ||
+    breakerSkips.length > 0;
   const cost = estimateCost(selected, output.usage);
   const totalTokens = output.usage.prompt_tokens + output.usage.completion_tokens;
-  const spent = options.noTrace ? 0 : db.prepare("SELECT spent_inr FROM teams WHERE id = ?").get(team.id).spent_inr;
-  const tokensUsed = options.noTrace ? 0 : db.prepare("SELECT tokens_used FROM teams WHERE id = ?").get(team.id).tokens_used;
-  if (!options.noTrace && tokensUsed + totalTokens > team.token_budget) {
+  const settled = options.noTrace ? true : reservation
+    ? settleStreamingBudget(team.id, reservation, cost, totalTokens)
+    : db.prepare(`UPDATE teams SET spent_inr = spent_inr + ?, tokens_used = tokens_used + ?
+      WHERE id = ? AND spent_inr + ? <= budget_inr AND tokens_used + ? <= token_budget`)
+      .run(cost, totalTokens, team.id, cost, totalTokens).changes === 1;
+  if (!settled) {
+    const current = getTeam.get(team.id);
+    const tokenLimit = current && current.tokens_used + totalTokens > current.token_budget;
     trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: selected.name,
       promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
-      costInr: 0, latencyMs: Date.now() - started, cacheHit: false, fallback: attempted > 1, status: 429, createdAt: now() });
-    throw Object.assign(new Error("Team token budget exhausted"), { status: 429, code: "token_budget_exceeded" });
+      embeddingTokens, costInr: cost + embeddingCost, latencyMs: Date.now() - started,
+      cacheHit: false, fallback: fallbackUsed, status: 429, createdAt: now() });
+    throw Object.assign(new Error(tokenLimit ? "Team token budget exhausted" : "Team budget exhausted"), {
+      status: 429, code: tokenLimit ? "token_budget_exceeded" : "budget_exceeded"
+    });
   }
-  if (!options.noTrace && spent + cost > team.budget_inr) {
-    trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: selected.name,
-      promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
-      costInr: 0, latencyMs: Date.now() - started, cacheHit: false, fallback: attempted > 1, status: 429, createdAt: now() });
-    throw Object.assign(new Error("Team budget exhausted"), { status: 429, code: "budget_exceeded" });
-  }
-  if (!options.noTrace) db.prepare("UPDATE teams SET spent_inr = spent_inr + ?, tokens_used = tokens_used + ? WHERE id = ?")
-    .run(cost, totalTokens, team.id);
   const result = {
-    id: `chatcmpl-${crypto.randomBytes(12).toString("hex")}`,
+    id: options.completionId || `chatcmpl-${crypto.randomBytes(12).toString("hex")}`,
     object: "chat.completion",
     created: Math.floor(Date.now() / 1000),
-    model: body.model || selected.model,
-    choices: [{ index: 0, message: output.message, finish_reason: output.message.tool_calls ? "tool_calls" : "stop" }],
+    model: selected.model,
+    choices: [{ index: 0, message: output.message,
+      finish_reason: output.finishReason || (output.message.tool_calls ? "tool_calls" : "stop") }],
     usage: { prompt_tokens: output.usage.prompt_tokens, completion_tokens: output.usage.completion_tokens,
       total_tokens: output.usage.prompt_tokens + output.usage.completion_tokens }
   };
-  if (cacheable) setCached(team.id, request, query, { result, provider: selected.name, usage: output.usage });
+  if (cacheable && !options.bypassCache) setCached(team.id, request, query,
+    { result, provider: selected.name, usage: output.usage }, team.policy);
   trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: selected.name,
     promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
-    costInr: cost, latencyMs: Date.now() - started, cacheHit: false, fallback: attempted > 1, status: 200, createdAt: now() });
+    embeddingTokens, costInr: cost + embeddingCost, latencyMs: Date.now() - started, cacheHit: false,
+    fallback: fallbackUsed, status: 200, createdAt: now() });
   return { result, provider: selected.name, usage: output.usage, cacheHit: false, latencyMs: Date.now() - started };
 }
 
@@ -734,19 +1143,45 @@ function newApiKey() {
   return `tomato_${crypto.randomBytes(24).toString("hex")}`;
 }
 
+function renderTemplate(template, variables) {
+  return template.replace(/\{\{(\w+)\}\}/g,
+    (_, key) => String(variables && variables[key] !== undefined ? variables[key] : ""));
+}
+
 function createTeam(name, options = {}) {
+  const teamName = typeof name === "string" ? name.trim() : "";
+  if (!teamName || teamName.length > 120) {
+    throw Object.assign(new Error("Team name must be a non-empty string of at most 120 characters"), { status: 400 });
+  }
+  const budget = options.budget_inr === undefined ? 1000 : Number(options.budget_inr);
+  const tokenBudget = options.token_budget === undefined ? 100000 : Number(options.token_budget);
+  const rpm = options.rpm === undefined ? 60 : Number(options.rpm);
+  const policy = options.policy || "cheapest";
+  const blockedTopics = options.blocked_topics === undefined ? [] : options.blocked_topics;
+  if (!Number.isFinite(budget) || budget < 0) {
+    throw Object.assign(new Error("budget_inr must be a non-negative number"), { status: 400 });
+  }
+  if (!Number.isInteger(tokenBudget) || tokenBudget < 0) {
+    throw Object.assign(new Error("token_budget must be a non-negative integer"), { status: 400 });
+  }
+  if (!Number.isInteger(rpm) || rpm < 1) {
+    throw Object.assign(new Error("rpm must be a positive integer"), { status: 400 });
+  }
+  if (!["cheapest", "fastest", "best-quality"].includes(policy)) {
+    throw Object.assign(new Error("policy must be cheapest, fastest, or best-quality"), { status: 400 });
+  }
+  if (!Array.isArray(blockedTopics) || blockedTopics.some(topic => typeof topic !== "string")) {
+    throw Object.assign(new Error("blocked_topics must be an array of strings"), { status: 400 });
+  }
   const id = crypto.randomUUID();
   const apiKey = newApiKey();
   const keyHash = crypto.createHash("sha256").update(apiKey).digest("hex");
-  const budget = options.budget_inr === undefined ? 1000 : Math.max(0, Number(options.budget_inr) || 0);
-  const tokenBudget = options.token_budget === undefined ? 100000 : Math.max(0, Number(options.token_budget) || 0);
-  const rpm = options.rpm === undefined ? 60 : Math.max(1, Number(options.rpm) || 1);
   db.prepare(`INSERT INTO teams (id, name, rpm, budget_inr, token_budget, blocked_topics, policy, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, name, rpm,
-    budget, tokenBudget, JSON.stringify(options.blocked_topics || []),
-    options.policy || "cheapest", now());
-  db.prepare("INSERT INTO api_keys (key_hash, team_id, label, created_at) VALUES (?, ?, ?, ?)")
-    .run(keyHash, id, "default", now());
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(id, teamName, rpm,
+    budget, tokenBudget, JSON.stringify(blockedTopics),
+    policy, now());
+  db.prepare("INSERT INTO api_keys (id, key_hash, team_id, label, created_at) VALUES (?, ?, ?, ?, ?)")
+    .run(crypto.randomUUID(), keyHash, id, "default", now());
   return { id, api_key: apiKey };
 }
 
@@ -759,11 +1194,11 @@ async function runEvalBackground(runId, dataset, config) {
       if (!prompt) continue;
       for (const model of config.models || ["gemini", "groq"]) {
         const scores = [];
+        const caseResults = [];
         let latency = 0;
         let cost = 0;
         for (const testCase of cases) {
-          const rendered = prompt.template.replace(/\{\{(\w+)\}\}/g,
-            (_, key) => String(testCase.variables && testCase.variables[key] || ""));
+          const rendered = renderTemplate(prompt.template, testCase.variables);
           const messages = [{ role: "user", content: `${rendered}\n${testCase.input || ""}` }];
           const start = Date.now();
           const pseudoTeam = { id: "eval", policy: "cheapest", blocked_topics: "[]", budget_inr: 1e9 };
@@ -772,12 +1207,23 @@ async function runEvalBackground(runId, dataset, config) {
           latency += Date.now() - start;
           cost += estimateCost(providers.find(p => p.name === completion.provider), completion.usage);
           const output = completion.result.choices[0].message.content || "";
-          scores.push(testCase.expected
+          const passed = testCase.expected
             ? output.toLowerCase().includes(String(testCase.expected).toLowerCase())
-            : Boolean(output));
+            : Boolean(output);
+          scores.push(passed);
+          const provider = providers.find(p => p.name === completion.provider);
+          caseResults.push({
+            case_id: testCase.id || null,
+            expected: testCase.expected ?? null,
+            output,
+            passed,
+            provider: completion.provider,
+            latency_ms: Date.now() - start,
+            cost_inr: provider ? estimateCost(provider, completion.usage) : 0
+          });
         }
         rows.push({ prompt_version: version, model, accuracy: scores.filter(Boolean).length / Math.max(1, scores.length),
-          latency_ms: latency / Math.max(1, scores.length), cost_inr: cost });
+          latency_ms: latency / Math.max(1, scores.length), cost_inr: cost, cases: caseResults });
       }
     }
     db.prepare("UPDATE eval_runs SET results = ?, status = 'completed' WHERE id = ?").run(JSON.stringify(rows), runId);
@@ -787,54 +1233,146 @@ async function runEvalBackground(runId, dataset, config) {
 }
 
 function openAiError(error) {
-  return { error: { message: error.message, type: error.status === 429 ? "rate_limit_error" : "invalid_request_error",
+  const type = error.status === 429 ? "rate_limit_error"
+    : error.status >= 500 ? "server_error"
+      : error.status === 401 ? "authentication_error" : "invalid_request_error";
+  return { error: { message: error.message, type,
     code: error.code || null } };
 }
 
 async function handleChat(req, res) {
   const team = authenticate(req);
   if (!team) return sendJson(res, 401, { error: { message: "Invalid or missing API key", type: "authentication_error" } });
-  if (!rpmAllowed(team)) return sendJson(res, 429, { error: { message: "Requests per minute limit exceeded", type: "rate_limit_error", code: "rpm_exceeded" } });
+  if (!rpmAllowed(team)) {
+    pushTrace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: 0, cacheHit: false,
+      fallback: false, status: 429, createdAt: now() });
+    return sendJson(res, 429, { error: { message: "Requests per minute limit exceeded", type: "rate_limit_error", code: "rpm_exceeded" } });
+  }
   const body = await readBody(req);
   if (!Array.isArray(body.messages) || !body.messages.length) {
+    pushTrace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: 0, cacheHit: false,
+      fallback: false, status: 400, createdAt: now() });
     return sendJson(res, 400, { error: { message: "messages must be a non-empty array", type: "invalid_request_error" } });
   }
   const allowedRoles = new Set(["system", "user", "assistant", "tool"]);
   const invalidMessageIndex = body.messages.findIndex(message =>
     !message || typeof message !== "object" || Array.isArray(message) || !allowedRoles.has(message.role));
   if (invalidMessageIndex !== -1) {
+    pushTrace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: 0, cacheHit: false,
+      fallback: false, status: 400, createdAt: now() });
     return sendJson(res, 400, { error: {
       message: `messages[${invalidMessageIndex}].role is required and must be system, user, assistant, or tool`,
       type: "invalid_request_error",
       param: `messages[${invalidMessageIndex}].role`
     } });
   }
+  const explicitMaxTokens = body.max_tokens !== undefined;
+  const maxTokens = body.max_tokens === undefined ? 1024 : Number(body.max_tokens);
+  if (!Number.isInteger(maxTokens) || maxTokens < 1 || maxTokens > 8192) {
+    pushTrace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: 0, cacheHit: false,
+      fallback: false, status: 400, createdAt: now() });
+    return sendJson(res, 400, { error: { message: "max_tokens must be an integer from 1 to 8192", type: "invalid_request_error" } });
+  }
+  body.max_tokens = maxTokens;
+  let reservation = null;
+  let completionBody = body;
+  if (body.stream) {
+    try {
+      reservation = reserveStreamingBudget(team, completionBody, explicitMaxTokens);
+    } catch (error) {
+      pushTrace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+        promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: 0, cacheHit: false,
+        fallback: false, status: error.status || 500, createdAt: now() });
+      return sendJson(res, error.status || 500, openAiError(error));
+    }
+  }
+  const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
+  let streamStarted = false;
+  let streamModel = body.model || "auto";
+  const writeStreamChunk = (delta, finishReason = null) => {
+    const chunk = {
+      id: completionId,
+      object: "chat.completion.chunk",
+      created: Math.floor(Date.now() / 1000),
+      model: streamModel,
+      choices: [{ index: 0, delta, finish_reason: finishReason }]
+    };
+    return res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+  };
   try {
-    const completion = await runCompletion(req, team, body);
+    const completion = await runCompletion(req, team, completionBody, {
+      reservation,
+      explicitMaxTokens,
+      completionId,
+      onDelta: body.stream ? async (delta, provider) => {
+        if (res.destroyed) return;
+        if (!streamStarted) {
+          streamStarted = true;
+          if (body.model === "auto" || !body.model) streamModel = provider.model;
+          res.writeHead(200, {
+            "content-type": "text/event-stream; charset=utf-8",
+            "cache-control": "no-cache, no-transform",
+            connection: "keep-alive",
+            "x-accel-buffering": "no",
+            "x-tomato-provider": provider.name
+          });
+          if (!writeStreamChunk({ role: "assistant" })) {
+            await new Promise(resolve => res.once("drain", resolve));
+          }
+        }
+        if (!writeStreamChunk(delta)) await new Promise(resolve => res.once("drain", resolve));
+      } : undefined
+    });
     if (!body.stream) {
       res.setHeader("x-tomato-provider", completion.provider);
       res.setHeader("x-tomato-cache-hit", String(completion.cacheHit));
       return sendJson(res, 200, completion.result);
     }
     const result = completion.result;
-    res.writeHead(200, {
-      "content-type": "text/event-stream; charset=utf-8",
-      "cache-control": "no-cache, no-transform",
-      connection: "keep-alive",
-      "x-accel-buffering": "no",
-      "x-tomato-provider": completion.provider
-    });
+    const hadProviderDeltas = streamStarted;
+    if (!streamStarted) {
+      streamStarted = true;
+      streamModel = result.model;
+      res.writeHead(200, {
+        "content-type": "text/event-stream; charset=utf-8",
+        "cache-control": "no-cache, no-transform",
+        connection: "keep-alive",
+        "x-accel-buffering": "no",
+        "x-tomato-provider": completion.provider
+      });
+      writeStreamChunk({ role: "assistant" });
+    }
     const choice = result.choices[0];
-    const delta = choice.message.tool_calls
-      ? { tool_calls: choice.message.tool_calls.map((call, index) => ({ index, ...call })) }
-      : { content: choice.message.content || "" };
-    const chunk = { id: result.id, object: "chat.completion.chunk", created: result.created, model: result.model,
-      choices: [{ index: 0, delta: { role: "assistant" }, finish_reason: null }] };
-    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-    res.write(`data: ${JSON.stringify({ ...chunk, choices: [{ index: 0, delta, finish_reason: choice.finish_reason }] })}\n\n`);
+    if (!hadProviderDeltas) {
+      if (choice.message.tool_calls) {
+        writeStreamChunk({ tool_calls: choice.message.tool_calls.map((call, index) => ({ index, ...call })) });
+      } else if (choice.message.content) {
+        writeStreamChunk({ content: choice.message.content });
+      }
+    }
+    writeStreamChunk({}, choice.finish_reason);
+    if (body.stream_options && body.stream_options.include_usage) {
+      res.write(`data: ${JSON.stringify({
+        id: completionId, object: "chat.completion.chunk", created: result.created, model: result.model,
+        choices: [], usage: result.usage
+      })}\n\n`);
+    }
     res.write("data: [DONE]\n\n");
     res.end();
   } catch (error) {
+    releaseStreamingBudget(team.id, reservation);
+    if (res.headersSent) {
+      if (!res.destroyed) {
+        res.write(`data: ${JSON.stringify(openAiError(error))}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+      return;
+    }
     sendJson(res, error.status || 500, openAiError(error));
   }
 }
@@ -892,28 +1430,58 @@ async function handle(req, res) {
       const body = await readBody(req);
       const existing = getTeam.get(teamMatch[1]);
       if (!existing) return sendJson(res, 404, { error: "Team not found" });
-      const updated = {
-        rpm: body.rpm === undefined ? existing.rpm : Math.max(1, Number(body.rpm)),
-        budget: body.budget_inr === undefined ? existing.budget_inr : Math.max(0, Number(body.budget_inr)),
-        tokenBudget: body.token_budget === undefined ? existing.token_budget : Math.max(0, Number(body.token_budget)),
-        policy: body.policy === undefined ? existing.policy : body.policy,
-        topics: body.blocked_topics === undefined ? existing.blocked_topics : JSON.stringify(body.blocked_topics)
-      };
-      if (!["cheapest", "fastest", "best-quality"].includes(updated.policy)) {
+      const rpm = body.rpm === undefined ? existing.rpm : Number(body.rpm);
+      const budget = body.budget_inr === undefined ? existing.budget_inr : Number(body.budget_inr);
+      const tokenBudget = body.token_budget === undefined ? existing.token_budget : Number(body.token_budget);
+      const policy = body.policy === undefined ? existing.policy : body.policy;
+      const blockedTopics = body.blocked_topics === undefined ? JSON.parse(existing.blocked_topics) : body.blocked_topics;
+      if (!Number.isInteger(rpm) || rpm < 1) return sendJson(res, 400, { error: "rpm must be a positive integer" });
+      if (!Number.isFinite(budget) || budget < 0) return sendJson(res, 400, { error: "budget_inr must be a non-negative number" });
+      if (!Number.isInteger(tokenBudget) || tokenBudget < 0) {
+        return sendJson(res, 400, { error: "token_budget must be a non-negative integer" });
+      }
+      if (!Array.isArray(blockedTopics) || blockedTopics.some(topic => typeof topic !== "string")) {
+        return sendJson(res, 400, { error: "blocked_topics must be an array of strings" });
+      }
+      if (!["cheapest", "fastest", "best-quality"].includes(policy)) {
         return sendJson(res, 400, { error: "policy must be cheapest, fastest, or best-quality" });
       }
+      const updated = {
+        rpm,
+        budget,
+        tokenBudget,
+        policy,
+        topics: JSON.stringify(blockedTopics)
+      };
       db.prepare("UPDATE teams SET rpm = ?, budget_inr = ?, token_budget = ?, policy = ?, blocked_topics = ? WHERE id = ?")
         .run(updated.rpm, updated.budget, updated.tokenBudget, updated.policy, updated.topics, teamMatch[1]);
       return sendJson(res, 200, { id: teamMatch[1], ...updated, blocked_topics: JSON.parse(updated.topics) });
     }
     const keyRoute = /^\/api\/teams\/([^/]+)\/keys$/.exec(url.pathname);
+    if (keyRoute && req.method === "GET") {
+      if (!getTeam.get(keyRoute[1])) return sendJson(res, 404, { error: "Team not found" });
+      return sendJson(res, 200, { keys: db.prepare(
+        "SELECT id, label, created_at FROM api_keys WHERE team_id = ? ORDER BY created_at ASC"
+      ).all(keyRoute[1]) });
+    }
     if (keyRoute && req.method === "POST") {
       if (!getTeam.get(keyRoute[1])) return sendJson(res, 404, { error: "Team not found" });
       const body = await readBody(req);
+      const label = typeof body.label === "string" ? body.label.trim() : "additional";
+      if (!label || label.length > 120) return sendJson(res, 400, { error: "Key label must be 1 to 120 characters" });
       const apiKey = newApiKey();
-      db.prepare("INSERT INTO api_keys (key_hash, team_id, label, created_at) VALUES (?, ?, ?, ?)")
-        .run(crypto.createHash("sha256").update(apiKey).digest("hex"), keyRoute[1], body.label || "additional", now());
-      return sendJson(res, 201, { api_key: apiKey });
+      db.prepare("INSERT INTO api_keys (id, key_hash, team_id, label, created_at) VALUES (?, ?, ?, ?, ?)")
+        .run(crypto.randomUUID(), crypto.createHash("sha256").update(apiKey).digest("hex"), keyRoute[1], label, now());
+      return sendJson(res, 201, { api_key: apiKey, label });
+    }
+    const revokeKeyRoute = /^\/api\/teams\/([^/]+)\/keys\/([^/]+)$/.exec(url.pathname);
+    if (revokeKeyRoute && req.method === "DELETE") {
+      const keys = db.prepare("SELECT id FROM api_keys WHERE team_id = ? ORDER BY created_at ASC").all(revokeKeyRoute[1]);
+      if (!getTeam.get(revokeKeyRoute[1])) return sendJson(res, 404, { error: "Team not found" });
+      if (!keys.some(key => key.id === revokeKeyRoute[2])) return sendJson(res, 404, { error: "API key not found" });
+      if (keys.length <= 1) return sendJson(res, 409, { error: "A team must retain at least one API key" });
+      db.prepare("DELETE FROM api_keys WHERE id = ? AND team_id = ?").run(revokeKeyRoute[2], revokeKeyRoute[1]);
+      return sendJson(res, 200, { revoked: true });
     }
     if (route === "GET /api/providers") return sendJson(res, 200, { providers: providers.filter(p => p.name !== "local-safe").map(({ name, model, cost, quality, local, apiKey }) => ({ name, model, cost_per_1k_tokens_inr: cost, quality, configured: Boolean(local || apiKey) })) });
     if (route === "GET /api/metrics") {
@@ -945,10 +1513,15 @@ async function handle(req, res) {
       const body = await readBody(req);
       const previous = db.prepare("SELECT MAX(version) AS version FROM prompts WHERE name = ?").get(promptRoute[1]);
       const version = (previous.version || 0) + 1;
-      db.prepare("UPDATE prompts SET active = 0 WHERE name = ?").run(promptRoute[1]);
       db.prepare("INSERT INTO prompts (name, version, template, active, created_at) VALUES (?, ?, ?, 0, ?)")
         .run(promptRoute[1], version, String(body.template || ""), now());
       return sendJson(res, 201, { name: promptRoute[1], version });
+    }
+    const activePromptRoute = /^\/api\/prompts\/([^/]+)\/active$/.exec(url.pathname);
+    if (activePromptRoute && req.method === "GET") {
+      const prompt = db.prepare("SELECT name, version, template, created_at FROM prompts WHERE name = ? AND active = 1")
+        .get(activePromptRoute[1]);
+      return prompt ? sendJson(res, 200, { prompt }) : sendJson(res, 404, { error: "No active prompt version" });
     }
     const promptVersion = /^\/api\/prompts\/([^/]+)\/versions\/(\d+)\/promote$/.exec(url.pathname);
     if (promptVersion && req.method === "POST") {
@@ -991,6 +1564,11 @@ async function handle(req, res) {
       const apiKey = body.api_key;
       if (typeof apiKey !== "string" || !apiKey) return sendJson(res, 401, { error: "A valid platform API key is required" });
       const orderId = String(body.order_id || "ORD-1001");
+      const promptName = String(body.prompt_name || "refund-agent");
+      const activePrompt = db.prepare("SELECT template, version FROM prompts WHERE name = ? AND active = 1").get(promptName);
+      const systemPrompt = activePrompt
+        ? renderTemplate(activePrompt.template, { order_id: orderId })
+        : "You are a helpful Tomato refund specialist. Look up the order before answering.";
       const toolSpec = [{
         type: "function",
         function: { name: "lookup_order", description: "Look up order status and refund eligibility", parameters: {
@@ -998,19 +1576,26 @@ async function handle(req, res) {
         } }
       }];
       const first = await callGateway(apiKey, req, { model: "auto", messages: [
-        { role: "system", content: "You are a helpful Tomato refund specialist. Look up the order before answering." },
+        { role: "system", content: systemPrompt },
         { role: "user", content: `Check order ${orderId} and explain refund eligibility.` }
-      ], tools: toolSpec, tool_choice: "auto" });
+      ], tools: toolSpec, tool_choice: "required" });
       const toolCall = first.result.choices[0].message.tool_calls && first.result.choices[0].message.tool_calls[0];
-      if (!toolCall || toolCall.function.name !== "lookup_order") return sendJson(res, 200, { answer: first.result.choices[0].message.content, provider: first.provider });
+      if (!toolCall || toolCall.function.name !== "lookup_order") {
+        return sendJson(res, 502, { error: "The model did not return the required lookup_order tool call" });
+      }
       const args = JSON.parse(toolCall.function.arguments);
-      const orders = { "ORD-1001": { status: "delivered", amount_inr: 1299, refundable: true }, "ORD-1002": { status: "shipped", amount_inr: 899, refundable: false } };
-      const order = orders[args.order_id] || null;
+      if (!args || typeof args.order_id !== "string" || !/^ORD-\d+$/i.test(args.order_id)) {
+        return sendJson(res, 502, { error: "The model returned an invalid order identifier" });
+      }
+      const orderRow = db.prepare("SELECT id, status, amount_inr, refundable FROM orders WHERE id = ?")
+        .get(args.order_id.toUpperCase());
+      const order = orderRow ? { ...orderRow, refundable: Boolean(orderRow.refundable) } : null;
       const final = await callGateway(apiKey, req, { model: "auto", messages: [
         { role: "system", content: "Explain the refund decision briefly based on the tool result. Never promise an unapproved refund." },
         { role: "user", content: `Order ${args.order_id} result: ${JSON.stringify(order)}. Customer asked about a refund.` }
       ] });
       return sendJson(res, 200, { order_id: args.order_id, order, answer: final.result.choices[0].message.content,
+        prompt_name: promptName, prompt_version: activePrompt ? activePrompt.version : null,
         providers: [first.provider, final.provider], traces: "Open the dashboard traces for this team." });
     }
     sendJson(res, 404, { error: "API route not found" });
@@ -1075,4 +1660,4 @@ function start() {
 
 if (require.main === module) start();
 
-module.exports = { redact, vectorize, similarity, start, closeDatabase: () => db.close() };
+module.exports = { redact, vectorize, similarity, validateSchema, start, closeDatabase: () => db.close() };
