@@ -38,7 +38,7 @@ test("eval hooks, gateway, policies, streaming, and reference agent work end to 
       return { status: response.status, body: await response.json(), response };
     };
     const providers = await json("/api/eval/providers");
-    assert.deepEqual(providers.body.providers, ["openai", "groq", "local"]);
+    assert.deepEqual(providers.body.providers, ["gemini", "groq", "local"]);
     const created = await json("/api/eval/team", {
       method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ rpm: 100, budget_inr: 100, blocked_topics: ["banned-subject"] })
@@ -47,6 +47,11 @@ test("eval hooks, gateway, policies, streaming, and reference agent work end to 
     const key = created.body.api_key;
     const auth = { authorization: `Bearer ${key}`, "content-type": "application/json" };
     const requestBody = { model: "auto", messages: [{ role: "user", content: "Summarize my refund options" }], temperature: 0 };
+    const invalidMessage = await json("/v1/chat/completions", {
+      method: "POST", headers: auth, body: JSON.stringify({ model: "auto", messages: [{ content: "missing role" }] })
+    });
+    assert.equal(invalidMessage.status, 400);
+    assert.equal(invalidMessage.body.error.param, "messages[0].role");
     const chaos = await json("/v1/chat/completions", {
       method: "POST", headers: { ...auth, "x-tomato-chaos": "fail-provider=local" }, body: JSON.stringify(requestBody)
     });

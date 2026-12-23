@@ -58,12 +58,13 @@ if (!evalColumns.has("error")) db.exec("ALTER TABLE eval_runs ADD COLUMN error T
 
 const providers = [
   {
-    name: "openai",
-    baseUrl: process.env.OPENAI_BASE_URL || "https://api.openai.com/v1",
-    apiKey: process.env.OPENAI_API_KEY || "",
-    model: process.env.OPENAI_MODEL || "gpt-4o-mini",
-    cost: 0.15,
-    quality: 0.95
+    name: "gemini",
+    kind: "gemini",
+    baseUrl: process.env.GEMINI_BASE_URL || "https://generativelanguage.googleapis.com/v1beta",
+    apiKey: process.env.GEMINI_API_KEY || "",
+    model: process.env.GEMINI_MODEL || "gemini-2.5-flash",
+    cost: 0.1,
+    quality: 0.93
   },
   {
     name: "groq",
@@ -98,6 +99,19 @@ const teamForKey = db.prepare(`
 
 function now() {
   return new Date().toISOString();
+}
+
+function safeProviderError(error, provider) {
+  let message = redact(error && error.message || "Unknown provider error");
+  for (const configuredProvider of providers) {
+    if (configuredProvider.apiKey) message = message.split(configuredProvider.apiKey).join("[REDACTED_SECRET]");
+  }
+  if (provider && provider.apiKey) message = message.split(provider.apiKey).join("[REDACTED_SECRET]");
+  return message.slice(0, 1000);
+}
+
+function logProviderEvent(event, details) {
+  console.warn(JSON.stringify({ timestamp: now(), event, ...details }));
 }
 
 function sendJson(res, status, value) {
@@ -316,6 +330,136 @@ async function callProvider(provider, request, outputRepair) {
   const messages = outputRepair
     ? [...request.messages, { role: "system", content: "Return only valid JSON matching the requested JSON schema." }]
     : request.messages;
+  if (provider.kind === "gemini") {
+    const systemParts = [];
+    const contents = [];
+    const toolNames = new Map();
+    for (const message of messages) {
+      if (message.role === "system" || message.role === "developer") {
+        systemParts.push({ text: typeof message.content === "string" ? message.content : "" });
+        continue;
+      }
+      if (message.role === "tool") {
+        let response;
+        try {
+          response = JSON.parse(message.content);
+        } catch {
+          response = { result: message.content };
+        }
+        contents.push({ role: "user", parts: [{
+          functionResponse: {
+            name: message.name || toolNames.get(message.tool_call_id) || "tool",
+            response
+          }
+        }] });
+        continue;
+      }
+      const parts = [];
+      if (typeof message.content === "string" && message.content) parts.push({ text: message.content });
+      else if (Array.isArray(message.content)) {
+        for (const part of message.content) {
+          if (part && part.type === "text" && typeof part.text === "string") parts.push({ text: part.text });
+          else if (part && part.type === "image_url" && part.image_url && typeof part.image_url.url === "string") {
+            const dataUri = /^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/.exec(part.image_url.url);
+            if (dataUri) parts.push({ inlineData: { mimeType: dataUri[1], data: dataUri[2] } });
+          }
+        }
+      }
+      for (const toolCall of message.tool_calls || []) {
+        if (toolCall.type === "function" && toolCall.function) {
+          if (toolCall.id) toolNames.set(toolCall.id, toolCall.function.name);
+          let args = {};
+          try {
+            args = JSON.parse(toolCall.function.arguments || "{}");
+          } catch {
+            throw Object.assign(new Error(`Invalid JSON arguments for tool ${toolCall.function.name}`), { retryable: false });
+          }
+          parts.push({ functionCall: { name: toolCall.function.name, args } });
+        }
+      }
+      if (parts.length) contents.push({ role: message.role === "assistant" ? "model" : "user", parts });
+    }
+
+    const generationConfig = {};
+    if (request.temperature !== undefined) generationConfig.temperature = request.temperature;
+    if (request.max_tokens !== undefined) generationConfig.maxOutputTokens = request.max_tokens;
+    if (request.response_format && request.response_format.type === "json_schema") {
+      generationConfig.responseMimeType = "application/json";
+      const schema = request.response_format.json_schema && request.response_format.json_schema.schema;
+      if (schema) generationConfig.responseSchema = schema;
+    } else if (request.response_format && request.response_format.type === "json_object") {
+      generationConfig.responseMimeType = "application/json";
+    }
+
+    const payload = { contents };
+    if (systemParts.length) payload.systemInstruction = { parts: systemParts };
+    if (Object.keys(generationConfig).length) payload.generationConfig = generationConfig;
+    if (request.tools && request.tools.length) {
+      payload.tools = [{
+        functionDeclarations: request.tools
+          .filter(tool => tool.type === "function" && tool.function)
+          .map(tool => ({
+            name: tool.function.name,
+            description: tool.function.description || "",
+            parameters: tool.function.parameters || { type: "object", properties: {} }
+          }))
+      }];
+      if (request.tool_choice === "none") {
+        payload.toolConfig = { functionCallingConfig: { mode: "NONE" } };
+      } else if (request.tool_choice === "required") {
+        payload.toolConfig = { functionCallingConfig: { mode: "ANY" } };
+      } else if (request.tool_choice && typeof request.tool_choice === "object" &&
+        request.tool_choice.function && request.tool_choice.function.name) {
+        payload.toolConfig = { functionCallingConfig: {
+          mode: "ANY", allowedFunctionNames: [request.tool_choice.function.name]
+        } };
+      }
+    }
+
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const endpoint = `${provider.baseUrl.replace(/\/$/, "")}/models/${encodeURIComponent(
+        request.model && request.model !== "auto" && request.model !== provider.name ? request.model : provider.model
+      )}:generateContent`;
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-goog-api-key": provider.apiKey },
+        body: JSON.stringify(payload),
+        signal: controller.signal
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw Object.assign(new Error(result.error && result.error.message || `Gemini returned HTTP ${response.status}`), {
+        status: response.status,
+        providerCode: result.error && (result.error.status || result.error.code),
+        retryable: response.status === 429 || response.status >= 500
+      });
+      const candidate = result.candidates && result.candidates[0];
+      if (!candidate || !candidate.content || !Array.isArray(candidate.content.parts)) {
+        throw Object.assign(new Error("Gemini returned no completion candidate"), { retryable: false });
+      }
+      const text = candidate.content.parts.filter(part => typeof part.text === "string").map(part => part.text).join("");
+      const toolCalls = candidate.content.parts.filter(part => part.functionCall && part.functionCall.name)
+        .map(part => ({
+          id: `call_${crypto.randomBytes(5).toString("hex")}`,
+          type: "function",
+          function: { name: part.functionCall.name, arguments: JSON.stringify(part.functionCall.args || {}) }
+        }));
+      return {
+        message: { role: "assistant", content: text || null, ...(toolCalls.length ? { tool_calls: toolCalls } : {}) },
+        usage: {
+          prompt_tokens: Number(result.usageMetadata && result.usageMetadata.promptTokenCount) || countTokens(messageText(messages)),
+          completion_tokens: Number(result.usageMetadata && result.usageMetadata.candidatesTokenCount) || countTokens(text)
+        }
+      };
+    } catch (error) {
+      if (error.name === "AbortError") error.retryable = true;
+      throw error;
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
   const payload = {
     model: request.model && request.model !== "auto" && request.model !== provider.name ? request.model : provider.model,
     messages,
@@ -335,7 +479,9 @@ async function callProvider(provider, request, outputRepair) {
     });
     const result = await response.json().catch(() => ({}));
     if (!response.ok) throw Object.assign(new Error(result.error && result.error.message || `Provider returned HTTP ${response.status}`), {
-      status: response.status, retryable: response.status === 429 || response.status >= 500
+      status: response.status,
+      providerCode: result.error && (result.error.code || result.error.type),
+      retryable: response.status === 429 || response.status >= 500
     });
     const choice = result.choices && result.choices[0];
     if (!choice || !choice.message) throw new Error("Provider returned no completion choice");
@@ -455,12 +601,24 @@ async function runCompletion(req, team, body, options = {}) {
 
   const chaosProvider = parseChaos(req);
   const candidates = routeProviders(team.policy, body.model);
+  const requestId = options.requestId || crypto.randomUUID();
   let selected = null;
   let output = null;
   let lastError = null;
   let attempted = 0;
+  const providerFailures = [];
+  const breakerSkips = [];
   for (const provider of candidates) {
-    if (!breakerAvailable(provider.name)) continue;
+    if (!breakerAvailable(provider.name)) {
+      const state = breakers.get(provider.name);
+      breakerSkips.push(provider.name);
+      if (!options.noTrace) logProviderEvent("provider_skipped_breaker_open", {
+        request_id: requestId,
+        provider: provider.name,
+        retry_after_ms: Math.max(0, state.openUntil - Date.now())
+      });
+      continue;
+    }
     attempted++;
     for (let retry = 0; retry < 2; retry++) {
       try {
@@ -485,6 +643,16 @@ async function runCompletion(req, team, body, options = {}) {
         break;
       } catch (error) {
         lastError = error;
+        const failure = {
+          provider: provider.name,
+          attempt: retry + 1,
+          http_status: error.status || null,
+          provider_code: error.providerCode || error.code || null,
+          retryable: error.retryable !== false,
+          message: safeProviderError(error, provider)
+        };
+        providerFailures.push(failure);
+        if (!options.noTrace) logProviderEvent("provider_attempt_failed", { request_id: requestId, ...failure });
         recordProviderFailure(provider.name);
         if (error.retryable === false || retry === 1 || chaosProvider === provider.name) break;
         await new Promise(resolve => setTimeout(resolve, Math.min(50 * attempted, 200)));
@@ -494,10 +662,30 @@ async function runCompletion(req, team, body, options = {}) {
   }
   if (!output || !selected) {
     const status = lastError && lastError.status === 429 ? 429 : 503;
+    if (!options.noTrace) logProviderEvent("provider_chain_failed", {
+      request_id: requestId,
+      route: team.policy,
+      attempted_providers: attempted,
+      failed_providers: providerFailures.map(failure => failure.provider),
+      skipped_breaker_open: breakerSkips,
+      message: lastError ? safeProviderError(lastError) : "No configured external provider; local fallback unavailable"
+    });
     trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
       promptTokens: countTokens(messageText(safeMessages)), completionTokens: 0, costInr: 0,
       latencyMs: Date.now() - started, cacheHit: false, fallback: attempted > 1, status, createdAt: now() });
     throw Object.assign(new Error(lastError ? lastError.message : "No available LLM provider"), { status, code: "provider_unavailable" });
+  }
+  if (!options.noTrace && (selected.local || providerFailures.length || breakerSkips.length)) {
+    logProviderEvent("provider_fallback_selected", {
+      request_id: requestId,
+      route: team.policy,
+      selected_provider: selected.name,
+      failed_providers: [...new Set(providerFailures.map(failure => failure.provider))],
+      skipped_breaker_open: breakerSkips,
+      reason: providerFailures.length ? "provider_attempt_failed"
+        : breakerSkips.length ? "all_configured_providers_circuit_open"
+          : "no_external_provider_configured"
+    });
   }
 
   const cost = estimateCost(selected, output.usage);
@@ -569,7 +757,7 @@ async function runEvalBackground(runId, dataset, config) {
     for (const version of config.prompt_versions || [1, 2]) {
       const prompt = db.prepare("SELECT * FROM prompts WHERE name = ? AND version = ?").get(config.prompt_name, version);
       if (!prompt) continue;
-      for (const model of config.models || ["openai", "groq"]) {
+      for (const model of config.models || ["gemini", "groq"]) {
         const scores = [];
         let latency = 0;
         let cost = 0;
@@ -610,6 +798,16 @@ async function handleChat(req, res) {
   const body = await readBody(req);
   if (!Array.isArray(body.messages) || !body.messages.length) {
     return sendJson(res, 400, { error: { message: "messages must be a non-empty array", type: "invalid_request_error" } });
+  }
+  const allowedRoles = new Set(["system", "user", "assistant", "tool"]);
+  const invalidMessageIndex = body.messages.findIndex(message =>
+    !message || typeof message !== "object" || Array.isArray(message) || !allowedRoles.has(message.role));
+  if (invalidMessageIndex !== -1) {
+    return sendJson(res, 400, { error: {
+      message: `messages[${invalidMessageIndex}].role is required and must be system, user, assistant, or tool`,
+      type: "invalid_request_error",
+      param: `messages[${invalidMessageIndex}].role`
+    } });
   }
   try {
     const completion = await runCompletion(req, team, body);
@@ -853,6 +1051,12 @@ function start() {
   server.listen(PORT, () => {
     gatewayUrl = `http://127.0.0.1:${server.address().port}`;
     console.log(`Tomato AI Platform listening on :${server.address().port}`);
+    console.info(JSON.stringify({
+      timestamp: now(),
+      event: "provider_configuration",
+      providers: providers.filter(provider => !provider.local)
+        .map(provider => ({ name: provider.name, configured: Boolean(provider.apiKey) }))
+    }));
   });
   for (const signal of ["SIGINT", "SIGTERM"]) {
     process.on(signal, () => {

@@ -14,11 +14,13 @@ npm start
 
 Set `TOMATO_ADMIN_TOKEN` to a long, secret value before using the admin API or exposing the service; admin routes fail closed when it is unset. `TOMATO_EVAL_MODE=true` enables the exact automated evaluation hooks; disable it in production. Data is persisted in `TOMATO_DATA_DIR` (default `./data`).
 
-The local provider is deterministic and is intended for development and tests. Configure `OPENAI_API_KEY` and/or `GROQ_API_KEY` to enable real OpenAI-compatible providers. Endpoints and model IDs can be overridden with `OPENAI_BASE_URL`, `GROQ_BASE_URL`, `OPENAI_MODEL`, and `GROQ_MODEL`. Routing prefers the available providers according to the team's policy and falls back to local when external providers are unavailable.
+The local provider is deterministic and is intended for development and tests. Configure `GEMINI_API_KEY` and/or `GROQ_API_KEY` to enable real providers. Gemini uses Google's native Generative Language API; set `GEMINI_MODEL` (default `gemini-2.5-flash`) and optionally `GEMINI_BASE_URL`. Groq endpoint and model can be overridden with `GROQ_BASE_URL` and `GROQ_MODEL`. The gateway translates its OpenAI-compatible chat-completions messages, tool calls, and JSON-schema requests to Gemini's native API, then normalizes Gemini responses back to the same gateway contract. Routing prefers available providers according to the team's policy and falls back to local when external providers are unavailable.
+
+Provider diagnostics are emitted as JSON lines to stderr/stdout. At startup, `provider_configuration` shows which external providers have credentials configured. On each failure, `provider_attempt_failed` includes the request ID, provider, attempt number, HTTP status, provider error code, retryability, and sanitized error message. `provider_fallback_selected` names the selected fallback and whether the cause was provider failures, open circuit breakers, or missing provider configuration. Prompts and API keys are not logged.
 
 ## API
 
-`POST /v1/chat/completions` accepts OpenAI chat-completions payloads, bearer API keys, SSE streaming, and function tools. Unknown model names (including `auto`) use the team's routing policy. The chaos hook `X-Tomato-Chaos: fail-provider=<name>` forces that provider to fail for that request, allowing the normal fallback path to run.
+`POST /v1/chat/completions` accepts OpenAI chat-completions payloads, bearer API keys, SSE streaming, and function tools. Every message must include a supported `role` (`system`, `user`, `assistant`, or `tool`) and `content`/tool-call data. Unknown model names (including `auto`) use the team's routing policy. The chaos hook `X-Tomato-Chaos: fail-provider=<name>` forces that provider to fail for that request, allowing the normal fallback path to run.
 
 Create a team with `POST /api/teams` and `X-Admin-Token: <TOMATO_ADMIN_TOKEN>`. The response contains a one-time `api_key`. Set `TOMATO_EVAL_MODE=true` to enable:
 
