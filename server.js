@@ -1640,6 +1640,20 @@ async function callGateway(apiKey, request, body) {
   return { result, provider: response.headers.get("x-tomato-provider") };
 }
 
+function paginationParams(url, defaultSize, maxSize, defaultLimit) {
+  const rawPage = url.searchParams.get("page");
+  const rawSize = url.searchParams.get("page_size");
+  const paged = rawPage !== null || rawSize !== null;
+  const pageSize = Math.min(maxSize, Math.max(1, Number(rawSize) || defaultSize));
+  const page = Math.max(1, Number(rawPage) || 1);
+  const limit = Math.min(maxSize, Math.max(1, Number(url.searchParams.get("limit")) || defaultLimit));
+  return { paged, page, pageSize, limit, offset: (page - 1) * pageSize };
+}
+
+function paginationMeta(total, page, pageSize) {
+  return { total, page, page_size: pageSize, pages: Math.max(1, Math.ceil(total / pageSize)) };
+}
+
 async function handle(req, res) {
   const url = new URL(req.url, `http://${req.headers.host || "localhost"}`);
   const route = `${req.method} ${url.pathname}`;
@@ -1665,10 +1679,20 @@ async function handle(req, res) {
     }
     if (route !== "POST /api/agent/refund" && !requireAdmin(req, res)) return;
     if (route === "GET /api/teams") {
-      const teams = db.prepare(`SELECT id, name, rpm, budget_inr, spent_inr, token_budget, tokens_used,
-        blocked_topics, policy, shadow_enabled, shadow_sample_rate, shadow_candidate,
-        shadow_budget_inr, shadow_spent_inr, created_at FROM teams ORDER BY created_at DESC`).all();
-      return sendJson(res, 200, { teams: teams.map(t => ({ ...t, blocked_topics: JSON.parse(t.blocked_topics) })) });
+      const paging = paginationParams(url, 10, 100, 100);
+      const total = db.prepare("SELECT COUNT(*) AS count FROM teams").get().count;
+      const rows = paging.paged
+        ? db.prepare(`SELECT id, name, rpm, budget_inr, spent_inr, token_budget, tokens_used,
+            blocked_topics, policy, shadow_enabled, shadow_sample_rate, shadow_candidate,
+            shadow_budget_inr, shadow_spent_inr, created_at FROM teams
+            ORDER BY created_at DESC LIMIT ? OFFSET ?`).all(paging.pageSize, paging.offset)
+        : db.prepare(`SELECT id, name, rpm, budget_inr, spent_inr, token_budget, tokens_used,
+            blocked_topics, policy, shadow_enabled, shadow_sample_rate, shadow_candidate,
+            shadow_budget_inr, shadow_spent_inr, created_at FROM teams ORDER BY created_at DESC`).all();
+      return sendJson(res, 200, {
+        teams: rows.map(t => ({ ...t, blocked_topics: JSON.parse(t.blocked_topics) })),
+        ...paginationMeta(total, paging.paged ? paging.page : 1, paging.paged ? paging.pageSize : paging.limit)
+      });
     }
     if (route === "POST /api/teams") {
       const body = await readBody(req);
@@ -1786,13 +1810,42 @@ async function handle(req, res) {
       return sendJson(res, 200, { ...summary, error_rate: summary.requests ? summary.errors / summary.requests : 0,
         p50_latency_ms: percentile(0.5), p95_latency_ms: percentile(0.95), teams });
     }
+    const traceDetailRoute = /^\/api\/traces\/([^/]+)$/.exec(url.pathname);
+    if (traceDetailRoute && req.method === "GET") {
+      const trace = db.prepare(`SELECT tr.*, t.name AS team_name FROM traces tr
+        JOIN teams t ON t.id = tr.team_id WHERE tr.id = ?`).get(traceDetailRoute[1]);
+      return trace ? sendJson(res, 200, { trace }) : sendJson(res, 404, { error: "Trace not found" });
+    }
     if (route === "GET /api/traces") {
-      const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 100));
-      return sendJson(res, 200, { traces: db.prepare(`SELECT tr.*, t.name AS team_name FROM traces tr
-        JOIN teams t ON t.id = tr.team_id ORDER BY created_at DESC LIMIT ?`).all(limit) });
+      const paging = paginationParams(url, 10, 100, 100);
+      const filters = [];
+      const params = [];
+      const teamId = url.searchParams.get("team_id");
+      if (teamId) { filters.push("tr.team_id = ?"); params.push(teamId); }
+      const status = url.searchParams.get("status");
+      if (status === "error") filters.push("tr.status >= 400");
+      else if (status === "ok") filters.push("tr.status < 400");
+      const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+      const total = db.prepare(`SELECT COUNT(*) AS count FROM traces tr ${where}`).get(...params).count;
+      const pageSize = paging.paged ? paging.pageSize : paging.limit;
+      const page = paging.paged ? paging.page : 1;
+      const rows = paging.paged
+        ? db.prepare(`SELECT tr.*, t.name AS team_name FROM traces tr
+            JOIN teams t ON t.id = tr.team_id ${where} ORDER BY created_at DESC LIMIT ? OFFSET ?`)
+            .all(...params, pageSize, paging.offset)
+        : db.prepare(`SELECT tr.*, t.name AS team_name FROM traces tr
+            JOIN teams t ON t.id = tr.team_id ${where} ORDER BY created_at DESC LIMIT ?`)
+            .all(...params, paging.limit);
+      return sendJson(res, 200, { traces: rows, ...paginationMeta(total, page, pageSize) });
+    }
+    const shadowDetailRoute = /^\/api\/shadow\/([^/]+)$/.exec(url.pathname);
+    if (shadowDetailRoute && req.method === "GET") {
+      const comparison = db.prepare(`SELECT sc.*, t.name AS team_name FROM shadow_comparisons sc
+        JOIN teams t ON t.id = sc.team_id WHERE sc.id = ?`).get(shadowDetailRoute[1]);
+      return comparison ? sendJson(res, 200, { comparison }) : sendJson(res, 404, { error: "Shadow comparison not found" });
     }
     if (route === "GET /api/shadow") {
-      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+      const paging = paginationParams(url, 10, 100, 50);
       const summary = db.prepare(`SELECT COUNT(*) AS comparisons,
         SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
         SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
@@ -1802,12 +1855,30 @@ async function handle(req, res) {
         SUM(candidate_cost_inr) AS candidate_spend_inr,
         AVG(CASE WHEN status = 'completed' THEN candidate_latency_ms END) AS avg_candidate_latency_ms
         FROM shadow_comparisons`).get();
-      const comparisons = db.prepare(`SELECT sc.*, t.name AS team_name FROM shadow_comparisons sc
-        JOIN teams t ON t.id = sc.team_id ORDER BY sc.created_at DESC LIMIT ?`).all(limit);
+      const filters = [];
+      const params = [];
+      const teamId = url.searchParams.get("team_id");
+      if (teamId) { filters.push("sc.team_id = ?"); params.push(teamId); }
+      const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
+      const total = db.prepare(`SELECT COUNT(*) AS count FROM shadow_comparisons sc ${where}`).get(...params).count;
+      const pageSize = paging.paged ? paging.pageSize : paging.limit;
+      const page = paging.paged ? paging.page : 1;
+      const comparisons = paging.paged
+        ? db.prepare(`SELECT sc.*, t.name AS team_name FROM shadow_comparisons sc
+            JOIN teams t ON t.id = sc.team_id ${where} ORDER BY sc.created_at DESC LIMIT ? OFFSET ?`)
+            .all(...params, pageSize, paging.offset)
+        : db.prepare(`SELECT sc.*, t.name AS team_name FROM shadow_comparisons sc
+            JOIN teams t ON t.id = sc.team_id ${where} ORDER BY sc.created_at DESC LIMIT ?`)
+            .all(...params, paging.limit);
       return sendJson(res, 200, {
         summary: {
           ...summary,
+          comparisons: summary.comparisons || 0,
+          completed: summary.completed || 0,
+          failed: summary.failed || 0,
+          skipped_budget: summary.skipped_budget || 0,
           dropped: summary.dropped || 0,
+          changed: summary.changed || 0,
           candidate_spend_inr: summary.candidate_spend_inr || 0,
           avg_candidate_latency_ms: summary.avg_candidate_latency_ms || 0,
         },
@@ -1818,7 +1889,36 @@ async function handle(req, res) {
           pending_bytes: shadowQueueBytes,
           max_bytes: SHADOW_QUEUE_MAX_BYTES
         },
-        comparisons
+        comparisons,
+        ...paginationMeta(total, page, pageSize)
+      });
+    }
+    if (route === "GET /api/analytics/spend") {
+      const requestedDate = url.searchParams.get("date");
+      const date = requestedDate || new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) ||
+        new Date(`${date}T00:00:00.000Z`).toISOString().slice(0, 10) !== date) {
+        return sendJson(res, 400, { error: "date must be a valid YYYY-MM-DD date in UTC" });
+      }
+      const startUtc = `${date}T00:00:00.000Z`;
+      const endUtc = new Date(Date.parse(startUtc) + 86400000).toISOString();
+      const teams = db.prepare(`SELECT t.id AS team_id, t.name,
+        COALESCE(SUM(tr.cost_inr), 0) AS spend_inr, COUNT(tr.id) AS request_count
+        FROM teams t LEFT JOIN traces tr ON tr.team_id = t.id
+          AND tr.created_at >= ? AND tr.created_at < ?
+        GROUP BY t.id
+        HAVING COUNT(tr.id) > 0
+        ORDER BY spend_inr DESC, t.name COLLATE NOCASE ASC`).all(startUtc, endUtc);
+      return sendJson(res, 200, {
+        date,
+        timezone: "UTC",
+        start_utc: startUtc,
+        end_utc_exclusive: endUtc,
+        currency: "INR",
+        total_spend_inr: teams.reduce((sum, team) => sum + team.spend_inr, 0),
+        request_count: teams.reduce((sum, team) => sum + team.request_count, 0),
+        top_spending_team: teams[0] || null,
+        teams
       });
     }
     if (route === "GET /api/cache") {
