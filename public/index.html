@@ -189,6 +189,11 @@
     .route-label { color: #a0aaba; }
     .panel-footer { padding: 10px 16px; border-top: 1px solid #252d39; color: #838e9f; font-size: 10px; }
     .empty-state { padding: 22px 12px; color: #7f8a9b; font-size: 11px; font-weight: 450; text-align: center; }
+    .shadow-panel { grid-column: 1 / -1; }
+    .shadow-output { max-width: 240px; color: #aab4c2; white-space: normal; overflow-wrap: anywhere; }
+    .shadow-output summary { color: #d3dae4; cursor: pointer; }
+    .shadow-summary { color: #8d99aa; font-size: 11px; }
+    #editShadowEnabled { width: auto; margin-right: 6px; }
     .manage-team-button { padding: 6px 9px; font-size: 10px; }
     dialog {
       width: min(700px, calc(100% - 24px));
@@ -362,6 +367,19 @@
             </div>
             <div class="panel-footer">Activity is shared with authorized workspace admins.</div>
           </section>
+          <section class="panel shadow-panel" id="shadow-section">
+            <div class="panel-header">
+              <div><h2>Shadow traffic</h2><div class="panel-description">Background candidate comparisons; candidate output never serves users or runs tools.</div></div>
+              <span class="panel-count" id="shadowQueue">Queue idle</span>
+            </div>
+            <div class="panel-footer shadow-summary" id="shadowSummary">Shadow traffic is disabled for teams by default.</div>
+            <div class="table-wrap">
+              <table class="activity-table">
+                <thead><tr><th>Team</th><th>Primary → candidate</th><th>Status / output changed</th><th>Candidate latency</th><th>Cost</th><th>Candidate output</th></tr></thead>
+                <tbody id="shadowComparisons"></tbody>
+              </table>
+            </div>
+          </section>
         </div>
       </main>
     </div>
@@ -395,6 +413,24 @@
         </label>
         <label class="wide-field">Blocked topics (comma-separated)
           <textarea id="editTeamBlockedTopics"></textarea>
+        </label>
+        <label class="wide-field"><span><input id="editShadowEnabled" type="checkbox"> Enable sampled shadow traffic</span>
+          <span class="panel-description">Runs a configured candidate in the background. Candidate tools are not sent or executed.</span>
+        </label>
+        <label>Candidate provider
+          <select id="editShadowCandidate">
+            <option value="">Select candidate</option>
+            <option value="gemini">Gemini</option>
+            <option value="groq">Groq</option>
+          </select>
+          <span class="panel-description">Choose a provider configured with an API key.</span>
+        </label>
+        <label>Sample rate (%)
+          <input id="editShadowSampleRate" type="number" min="0.1" max="100" step="0.1" value="5">
+        </label>
+        <label>Shadow spend cap (₹)
+          <input id="editShadowBudget" type="number" min="0" step="0.01" value="1">
+          <span id="shadowBudgetNote" class="panel-description"></span>
         </label>
         <div class="settings-actions">
           <button type="submit" id="saveTeamSettings">Save team settings</button>
@@ -449,8 +485,8 @@
       button.innerHTML = '<span aria-hidden="true">◌</span> Loading';
       setStatus("Loading workspace activity…");
       try {
-        const [metrics, traceData, teamData] = await Promise.all([
-          api("/api/metrics"), api("/api/traces?limit=12"), api("/api/teams")
+        const [metrics, traceData, teamData, shadowData] = await Promise.all([
+          api("/api/metrics"), api("/api/traces?limit=12"), api("/api/teams"), api("/api/shadow?limit=12")
         ]);
         document.querySelector("#requests").textContent = metrics.requests || 0;
         document.querySelector("#latency").textContent = `${metrics.p50_latency_ms || 0} / ${metrics.p95_latency_ms || 0} ms`;
@@ -471,6 +507,22 @@
         document.querySelector("#teams").innerHTML = teamRows || '<tr><td class="empty-state" colspan="6">No teams yet. Add one to get started.</td></tr>';
         const traceRows = traceData.traces.map(t => `<tr><td>${escapeHtml(t.team_name)}</td><td><span class="provider-pill"><span class="provider-dot"></span>${escapeHtml(t.provider || "—")}</span></td><td>${t.prompt_tokens + t.completion_tokens}</td><td>${t.latency_ms} ms</td><td><span class="route-label">${escapeHtml(t.route)}${t.cache_hit ? " · cache" : ""}${t.fallback ? " · fallback" : ""}</span></td></tr>`).join("");
         document.querySelector("#traces").innerHTML = traceRows || '<tr><td class="empty-state" colspan="5">No request activity yet.</td></tr>';
+        const shadowSummary = shadowData.summary;
+        document.querySelector("#shadowQueue").textContent = `${shadowData.queue.running} running · ${shadowData.queue.pending} queued · ${shadowSummary.dropped} dropped`;
+        document.querySelector("#shadowSummary").textContent =
+          `${shadowSummary.completed || 0} completed · ${shadowSummary.failed || 0} failed · ${shadowSummary.changed || 0} outputs differed · ₹${Number(shadowSummary.candidate_spend_inr || 0).toFixed(4)} candidate spend`;
+        const shadowRows = shadowData.comparisons.map(item => `<tr>
+          <td>${escapeHtml(item.team_name)}</td>
+          <td>${escapeHtml(item.primary_provider)} → ${escapeHtml(item.candidate_provider)}</td>
+          <td>${escapeHtml(item.status)}${item.output_changed === null ? "" : item.output_changed ? " · changed" : " · same"}</td>
+          <td>${item.candidate_latency_ms} / ${item.primary_latency_ms} ms<br><span class="panel-description">candidate / primary</span></td>
+          <td>₹${Number(item.candidate_cost_inr || 0).toFixed(4)} / ₹${Number(item.primary_cost_inr || 0).toFixed(4)}<br><span class="panel-description">candidate / primary</span></td>
+          <td class="shadow-output"><details><summary>View outputs</summary>
+            <strong>Primary:</strong> ${escapeHtml(item.primary_output || "—")}<br>
+            <strong>Candidate:</strong> ${escapeHtml(item.candidate_output || item.error || "—")}
+          </details></td>
+        </tr>`).join("");
+        document.querySelector("#shadowComparisons").innerHTML = shadowRows || '<tr><td class="empty-state" colspan="6">No shadow comparisons yet.</td></tr>';
         setStatus("Workspace activity is up to date", "success");
       } catch (error) {
         setStatus(error.message, "error");
@@ -501,6 +553,13 @@
         document.querySelector("#editTeamTokenBudget").value = selectedTeam.token_budget;
         document.querySelector("#editTeamPolicy").value = selectedTeam.policy;
         document.querySelector("#editTeamBlockedTopics").value = selectedTeam.blocked_topics.join(", ");
+        document.querySelector("#editShadowEnabled").checked = Boolean(selectedTeam.shadow_enabled);
+        document.querySelector("#editShadowCandidate").value = selectedTeam.shadow_candidate || "";
+        document.querySelector("#editShadowSampleRate").value = selectedTeam.shadow_sample_rate
+          ? selectedTeam.shadow_sample_rate * 100 : 5;
+        document.querySelector("#editShadowBudget").value = selectedTeam.shadow_budget_inr || 1;
+        document.querySelector("#shadowBudgetNote").textContent =
+          `Estimated spend to date: ₹${Number(selectedTeam.shadow_spent_inr || 0).toFixed(4)}; increasing the cap does not reset spend.`;
         document.querySelector("#issuedKey").textContent = "";
         document.querySelector("#apiKeyLabel").value = "";
         await loadTeamKeys();
@@ -536,7 +595,11 @@
             budget_inr: Number(document.querySelector("#editTeamBudget").value),
             token_budget: Number(document.querySelector("#editTeamTokenBudget").value),
             policy: document.querySelector("#editTeamPolicy").value,
-            blocked_topics: parseTopics(document.querySelector("#editTeamBlockedTopics").value)
+            blocked_topics: parseTopics(document.querySelector("#editTeamBlockedTopics").value),
+            shadow_enabled: document.querySelector("#editShadowEnabled").checked,
+            shadow_candidate: document.querySelector("#editShadowCandidate").value,
+            shadow_sample_rate: Number(document.querySelector("#editShadowSampleRate").value) / 100,
+            shadow_budget_inr: Number(document.querySelector("#editShadowBudget").value)
           })
         });
         await refresh();

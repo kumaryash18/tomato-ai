@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { DatabaseSync } = require("node:sqlite");
 const { Worker } = require("node:worker_threads");
+const { performance } = require("node:perf_hooks");
 const Ajv = require("ajv");
 const addFormats = require("ajv-formats");
 
@@ -23,6 +24,9 @@ const EVAL_MODE = process.env.TOMATO_EVAL_MODE === "true";
 const ADMIN_TOKEN = process.env.TOMATO_ADMIN_TOKEN || "";
 const CACHE_THRESHOLD = numericEnv("TOMATO_CACHE_THRESHOLD", 0.92, 0, 1);
 const CACHE_TTL_MS = numericEnv("TOMATO_CACHE_TTL_SECONDS", 300, 1) * 1000;
+const SHADOW_QUEUE_CAPACITY = numericEnv("TOMATO_SHADOW_QUEUE_CAPACITY", 200, 1, 10000, true);
+const SHADOW_CONCURRENCY = numericEnv("TOMATO_SHADOW_CONCURRENCY", 2, 1, 32, true);
+const SHADOW_QUEUE_MAX_BYTES = numericEnv("TOMATO_SHADOW_QUEUE_MAX_BYTES", 16 * 1024 * 1024, 1024);
 const GEMINI_EMBEDDING_MODEL = process.env.GEMINI_EMBEDDING_MODEL || "gemini-embedding-001";
 const GEMINI_EMBEDDING_COST = numericEnv("GEMINI_EMBEDDING_COST_PER_1K_TOKENS_INR", 0.02, 0);
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -40,6 +44,9 @@ db.exec(`
     budget_inr REAL NOT NULL DEFAULT 1000, spent_inr REAL NOT NULL DEFAULT 0,
     token_budget INTEGER NOT NULL DEFAULT 100000, tokens_used INTEGER NOT NULL DEFAULT 0,
     blocked_topics TEXT NOT NULL DEFAULT '[]', policy TEXT NOT NULL DEFAULT 'cheapest',
+    shadow_enabled INTEGER NOT NULL DEFAULT 0, shadow_sample_rate REAL NOT NULL DEFAULT 0,
+    shadow_candidate TEXT NOT NULL DEFAULT '', shadow_budget_inr REAL NOT NULL DEFAULT 0,
+    shadow_spent_inr REAL NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS api_keys (
@@ -67,6 +74,17 @@ db.exec(`
     fallback INTEGER NOT NULL, status INTEGER NOT NULL, created_at TEXT NOT NULL,
     FOREIGN KEY(team_id) REFERENCES teams(id)
   );
+  CREATE TABLE IF NOT EXISTS shadow_comparisons (
+    id TEXT PRIMARY KEY, request_id TEXT NOT NULL, team_id TEXT NOT NULL,
+    primary_provider TEXT NOT NULL, candidate_provider TEXT NOT NULL,
+    status TEXT NOT NULL, primary_output TEXT, candidate_output TEXT,
+    output_changed INTEGER, primary_latency_ms INTEGER NOT NULL DEFAULT 0,
+    candidate_latency_ms INTEGER NOT NULL DEFAULT 0, primary_cost_inr REAL NOT NULL DEFAULT 0,
+    candidate_tokens INTEGER NOT NULL DEFAULT 0,
+    candidate_cost_inr REAL NOT NULL DEFAULT 0, error TEXT,
+    created_at TEXT NOT NULL, completed_at TEXT,
+    FOREIGN KEY(team_id) REFERENCES teams(id)
+  );
   CREATE TABLE IF NOT EXISTS orders (
     id TEXT PRIMARY KEY, status TEXT NOT NULL, amount_inr REAL NOT NULL,
     refundable INTEGER NOT NULL
@@ -87,6 +105,13 @@ if (!traceColumns.has("embedding_tokens")) db.exec("ALTER TABLE traces ADD COLUM
 const teamColumns = new Set(db.prepare("PRAGMA table_info(teams)").all().map(column => column.name));
 if (!teamColumns.has("token_budget")) db.exec("ALTER TABLE teams ADD COLUMN token_budget INTEGER NOT NULL DEFAULT 100000");
 if (!teamColumns.has("tokens_used")) db.exec("ALTER TABLE teams ADD COLUMN tokens_used INTEGER NOT NULL DEFAULT 0");
+if (!teamColumns.has("shadow_enabled")) db.exec("ALTER TABLE teams ADD COLUMN shadow_enabled INTEGER NOT NULL DEFAULT 0");
+if (!teamColumns.has("shadow_sample_rate")) db.exec("ALTER TABLE teams ADD COLUMN shadow_sample_rate REAL NOT NULL DEFAULT 0");
+if (!teamColumns.has("shadow_candidate")) db.exec("ALTER TABLE teams ADD COLUMN shadow_candidate TEXT NOT NULL DEFAULT ''");
+if (!teamColumns.has("shadow_budget_inr")) db.exec("ALTER TABLE teams ADD COLUMN shadow_budget_inr REAL NOT NULL DEFAULT 0");
+if (!teamColumns.has("shadow_spent_inr")) db.exec("ALTER TABLE teams ADD COLUMN shadow_spent_inr REAL NOT NULL DEFAULT 0");
+const shadowColumns = new Set(db.prepare("PRAGMA table_info(shadow_comparisons)").all().map(column => column.name));
+if (!shadowColumns.has("primary_cost_inr")) db.exec("ALTER TABLE shadow_comparisons ADD COLUMN primary_cost_inr REAL NOT NULL DEFAULT 0");
 const evalColumns = new Set(db.prepare("PRAGMA table_info(eval_runs)").all().map(column => column.name));
 if (!evalColumns.has("status")) db.exec("ALTER TABLE eval_runs ADD COLUMN status TEXT NOT NULL DEFAULT 'completed'");
 if (!evalColumns.has("error")) db.exec("ALTER TABLE eval_runs ADD COLUMN error TEXT");
@@ -118,6 +143,9 @@ const counters = new Map();
 const breakers = new Map(providers.map(p => [p.name, { failures: 0, openUntil: 0, halfOpen: false }]));
 const cacheEntries = [];
 const traceQueue = [];
+const shadowQueue = [];
+let shadowActive = 0;
+let shadowQueueBytes = 0;
 let drainingTraces = false;
 let traceWorker = null;
 let gatewayUrl = "";
@@ -785,6 +813,181 @@ function estimateCost(provider, usage) {
   return (usage.prompt_tokens + usage.completion_tokens) * provider.cost / 1000;
 }
 
+function shadowOutput(message) {
+  if (typeof message.content === "string" && message.content) return redact(message.content).slice(0, 4000);
+  if (Array.isArray(message.tool_calls) && message.tool_calls.length) {
+    return redact(JSON.stringify(message.tool_calls)).slice(0, 4000);
+  }
+  return "";
+}
+
+function shadowRecord(job, values) {
+  db.prepare(`INSERT INTO shadow_comparisons (
+    id, request_id, team_id, primary_provider, candidate_provider, status,
+    primary_output, candidate_output, output_changed, primary_latency_ms,
+    candidate_latency_ms, primary_cost_inr, candidate_tokens, candidate_cost_inr, error, created_at, completed_at
+  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(job.id, job.requestId, job.teamId, job.primaryProvider, job.candidateProvider,
+      values.status, values.primaryOutput || null, values.candidateOutput || null,
+      values.outputChanged === undefined ? null : values.outputChanged ? 1 : 0,
+      values.primaryLatencyMs || 0, values.candidateLatencyMs || 0, job.primaryCostInr,
+      values.candidateTokens || 0,
+      values.candidateCostInr || 0, values.error || null, job.createdAt, values.completedAt || null);
+}
+
+function shadowUpdate(job, values) {
+  db.prepare(`UPDATE shadow_comparisons SET status = ?,
+    primary_output = COALESCE(?, primary_output), candidate_output = COALESCE(?, candidate_output),
+    output_changed = COALESCE(?, output_changed), primary_latency_ms = COALESCE(?, primary_latency_ms),
+    candidate_latency_ms = COALESCE(?, candidate_latency_ms),
+    candidate_tokens = COALESCE(?, candidate_tokens),
+    candidate_cost_inr = COALESCE(?, candidate_cost_inr), error = COALESCE(?, error),
+    completed_at = COALESCE(?, completed_at)
+    WHERE id = ?`)
+    .run(values.status, values.primaryOutput || null, values.candidateOutput || null,
+      values.outputChanged === undefined ? null : values.outputChanged ? 1 : 0,
+      values.primaryLatencyMs === undefined ? null : values.primaryLatencyMs,
+      values.candidateLatencyMs === undefined ? null : values.candidateLatencyMs,
+      values.candidateTokens === undefined ? null : values.candidateTokens,
+      values.candidateCostInr === undefined ? null : values.candidateCostInr,
+      values.error || null, values.completedAt || null, job.id);
+}
+
+function queueShadowComparison(team, body, completion) {
+  if (!team.shadow_enabled || team.shadow_sample_rate <= 0 || completion.cacheHit) return;
+  const candidate = providers.find(provider => provider.name === team.shadow_candidate && !provider.local);
+  if (!candidate || !candidate.apiKey || candidate.name === completion.provider) return;
+  if (Math.random() >= team.shadow_sample_rate) return;
+
+  const job = {
+    id: crypto.randomUUID(),
+    requestId: completion.result.id,
+    teamId: team.id,
+    primaryProvider: completion.provider,
+    candidateProvider: candidate.name,
+    createdAt: now(),
+    primaryOutput: shadowOutput(completion.result.choices[0].message),
+    primaryLatencyMs: completion.latencyMs,
+    primaryCostInr: estimateCost(providers.find(provider => provider.name === completion.provider), completion.usage),
+    body: {
+      model: candidate.model,
+      messages: cleanMessages(body.messages),
+      temperature: body.temperature,
+      max_tokens: Math.min(Number(body.max_tokens) || 1024, 512),
+      response_format: body.response_format
+    }
+  };
+  job.queueBytes = Buffer.byteLength(JSON.stringify({ body: job.body, primaryOutput: job.primaryOutput }));
+  if (shadowQueue.length >= SHADOW_QUEUE_CAPACITY ||
+    job.queueBytes > SHADOW_QUEUE_MAX_BYTES ||
+    shadowQueueBytes + job.queueBytes > SHADOW_QUEUE_MAX_BYTES) {
+    setImmediate(() => {
+      try {
+        shadowRecord(job, {
+          status: "dropped",
+          primaryOutput: job.primaryOutput,
+          primaryLatencyMs: job.primaryLatencyMs,
+          error: "Shadow queue capacity or memory limit reached",
+          completedAt: now()
+        });
+      } catch (error) {
+        console.error(`${now()} shadow comparison persistence failed: ${redact(error.message)}`);
+      }
+    });
+    return;
+  }
+  shadowQueue.push(job);
+  shadowQueueBytes += job.queueBytes;
+  setImmediate(pumpShadowQueue);
+}
+
+function pumpShadowQueue() {
+  while (shadowActive < SHADOW_CONCURRENCY && shadowQueue.length) {
+    const job = shadowQueue.shift();
+    shadowQueueBytes -= job.queueBytes;
+    shadowActive++;
+    processShadowComparison(job).catch(error => {
+      console.error(`${now()} shadow comparison failed: ${redact(error.message)}`);
+    }).finally(() => {
+      shadowActive--;
+      setImmediate(pumpShadowQueue);
+    });
+  }
+}
+
+async function processShadowComparison(job) {
+  let reservedCost = 0;
+  let reservationMade = false;
+  let provider = providers.find(item => item.name === job.candidateProvider);
+  try {
+    shadowRecord(job, {
+      status: "queued",
+      primaryOutput: job.primaryOutput,
+      primaryLatencyMs: job.primaryLatencyMs
+    });
+    const team = getTeam.get(job.teamId);
+    if (!team || !team.shadow_enabled || team.shadow_candidate !== job.candidateProvider) {
+      shadowUpdate(job, { status: "skipped_disabled", completedAt: now() });
+      return;
+    }
+    if (!provider || provider.local || !provider.apiKey) {
+      shadowUpdate(job, {
+        status: "failed",
+        error: "Candidate provider is not configured",
+        completedAt: now()
+      });
+      return;
+    }
+    const prompt = messageText(job.body.messages);
+    const estimatedPromptTokens = Math.max(countTokens(prompt), Math.ceil(prompt.length / 2) + 32);
+    const reservedTokens = estimatedPromptTokens + job.body.max_tokens;
+    reservedCost = reservedTokens * provider.cost / 1000;
+    const reservation = db.prepare(`UPDATE teams SET shadow_spent_inr = shadow_spent_inr + ?
+      WHERE id = ? AND shadow_enabled = 1 AND shadow_candidate = ? AND shadow_budget_inr > 0
+      AND shadow_spent_inr + ? <= shadow_budget_inr`)
+      .run(reservedCost, job.teamId, job.candidateProvider, reservedCost);
+    if (reservation.changes !== 1) {
+      shadowUpdate(job, {
+        status: "skipped_budget",
+        error: "Shadow spend cap reached or disabled",
+        completedAt: now()
+      });
+      return;
+    }
+    reservationMade = true;
+    shadowUpdate(job, { status: "running" });
+    const started = performance.now();
+    const result = await callProvider(provider, job.body, false);
+    const candidateLatencyMs = Math.round(performance.now() - started);
+    const candidateOutput = shadowOutput(result.message);
+    const candidateCost = estimateCost(provider, result.usage);
+    db.prepare("UPDATE teams SET shadow_spent_inr = shadow_spent_inr - ? + ? WHERE id = ?")
+      .run(reservedCost, candidateCost, job.teamId);
+    reservationMade = false;
+    const normalize = value => value.trim().replace(/\s+/g, " ").toLowerCase();
+    shadowUpdate(job, {
+      status: "completed",
+      candidateOutput,
+      outputChanged: normalize(job.primaryOutput) !== normalize(candidateOutput),
+      candidateLatencyMs,
+      candidateTokens: result.usage.prompt_tokens + result.usage.completion_tokens,
+      candidateCostInr: candidateCost,
+      completedAt: now()
+    });
+  } catch (error) {
+    if (reservationMade) {
+      db.prepare("UPDATE teams SET shadow_spent_inr = shadow_spent_inr - ? WHERE id = ?")
+        .run(reservedCost, job.teamId);
+    }
+    const safeMessage = safeProviderError(error, provider);
+    try {
+      shadowUpdate(job, { status: "failed", error: safeMessage, completedAt: now() });
+    } catch (persistError) {
+      console.error(`${now()} shadow failure record persistence failed: ${redact(persistError.message)}`);
+    }
+  }
+}
+
 function reserveStreamingBudget(team, request, explicitMaxTokens = true) {
   const prompt = messageText(cleanMessages(request.messages || []));
   const estimatedPromptTokens = Math.max(countTokens(prompt), Math.ceil(prompt.length / 2) + 32);
@@ -869,6 +1072,8 @@ function isBlocked(messages, topics) {
 
 async function runCompletion(req, team, body, options = {}) {
   const started = Date.now();
+  let providerElapsedMs = 0;
+  let streamForwardingMs = 0;
   const trace = value => { if (!options.noTrace) pushTrace(value); };
   const safeMessages = cleanMessages(body.messages || []);
   const blocked = isBlocked(safeMessages, JSON.parse(team.blocked_topics || "[]"));
@@ -923,7 +1128,15 @@ async function runCompletion(req, team, body, options = {}) {
         promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: embeddingCost,
         latencyMs: Date.now() - started, cacheHit: true, fallback: false, status: 200, createdAt: now() });
       const result = { ...cached.result, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
-      return { result, provider: cached.provider, usage: { prompt_tokens: 0, completion_tokens: 0 }, cacheHit: true, latencyMs: Date.now() - started };
+      return {
+        result,
+        provider: cached.provider,
+        usage: { prompt_tokens: 0, completion_tokens: 0 },
+        cacheHit: true,
+        latencyMs: Date.now() - started,
+        providerElapsedMs,
+        streamForwardingMs
+      };
     }
   }
 
@@ -985,30 +1198,47 @@ async function runCompletion(req, team, body, options = {}) {
           throw Object.assign(new Error(`Chaos test forced ${provider.name} to fail`), { status: 503, retryable: true });
         }
         const streamCallback = options.onDelta && !body.response_format
-          ? (delta, source) => {
-            const hasContent = typeof delta.content === "string" && delta.content.length > 0;
-            const hasToolCall = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
-            if (!hasContent && !hasToolCall) return;
-            streamOutputStarted = true;
-            if (typeof delta.content === "string") streamedText += delta.content;
-            for (const toolCall of delta.tool_calls || []) {
-              if (toolCall.function && typeof toolCall.function.arguments === "string") {
-                streamedText += toolCall.function.arguments;
+          ? async (delta, source) => {
+            const callbackStarted = performance.now();
+            try {
+              const hasContent = typeof delta.content === "string" && delta.content.length > 0;
+              const hasToolCall = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+              if (!hasContent && !hasToolCall) return;
+              streamOutputStarted = true;
+              if (typeof delta.content === "string") streamedText += delta.content;
+              for (const toolCall of delta.tool_calls || []) {
+                if (toolCall.function && typeof toolCall.function.arguments === "string") {
+                  streamedText += toolCall.function.arguments;
+                }
               }
+              return await options.onDelta(delta, source);
+            } finally {
+              streamForwardingMs += performance.now() - callbackStarted;
             }
-            return options.onDelta(delta, source);
           }
           : null;
-        let candidate = await callProvider(provider, request, false, streamCallback);
+        const providerStarted = performance.now();
+        let candidate;
+        try {
+          candidate = await callProvider(provider, request, false, streamCallback);
+        } finally {
+          providerElapsedMs += performance.now() - providerStarted;
+        }
         const schemaIssue = body.response_format && body.response_format.type === "json_schema"
           ? validateSchema(candidate.message.content, body.response_format.json_schema)
           : null;
         if (schemaIssue) {
           const firstUsage = candidate.usage;
-          const repaired = await callProvider(provider, {
-            ...request,
-            messages: [...safeMessages, { role: "system", content: `Repair the previous output: ${schemaIssue}. Match the JSON schema exactly.` }]
-          }, true);
+          const repairStarted = performance.now();
+          let repaired;
+          try {
+            repaired = await callProvider(provider, {
+              ...request,
+              messages: [...safeMessages, { role: "system", content: `Repair the previous output: ${schemaIssue}. Match the JSON schema exactly.` }]
+            }, true);
+          } finally {
+            providerElapsedMs += performance.now() - repairStarted;
+          }
           const remainingIssue = validateSchema(repaired.message.content, body.response_format.json_schema);
           if (remainingIssue) throw Object.assign(new Error(`Output did not satisfy JSON schema after repair: ${remainingIssue}`), { status: 502 });
           candidate = {
@@ -1128,7 +1358,15 @@ async function runCompletion(req, team, body, options = {}) {
     promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
     embeddingTokens, costInr: cost + embeddingCost, latencyMs: Date.now() - started, cacheHit: false,
     fallback: fallbackUsed, status: 200, createdAt: now() });
-  return { result, provider: selected.name, usage: output.usage, cacheHit: false, latencyMs: Date.now() - started };
+  return {
+    result,
+    provider: selected.name,
+    usage: output.usage,
+    cacheHit: false,
+    latencyMs: Date.now() - started,
+    providerElapsedMs,
+    streamForwardingMs
+  };
 }
 
 function requireAdmin(req, res) {
@@ -1241,6 +1479,8 @@ function openAiError(error) {
 }
 
 async function handleChat(req, res) {
+  const gatewayStarted = performance.now();
+  const benchmarkTiming = EVAL_MODE && req.headers["x-tomato-benchmark"] === "true";
   const team = authenticate(req);
   if (!team) return sendJson(res, 401, { error: { message: "Invalid or missing API key", type: "authentication_error" } });
   if (!rpmAllowed(team)) {
@@ -1293,6 +1533,16 @@ async function handleChat(req, res) {
   const completionId = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
   let streamStarted = false;
   let streamModel = body.model || "auto";
+  const streamHeaders = providerName => ({
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+    "x-tomato-provider": providerName,
+    ...(benchmarkTiming ? {
+      trailer: "x-tomato-provider-time-ms, x-tomato-stream-forwarding-ms, x-tomato-gateway-overhead-ms"
+    } : {})
+  });
   const writeStreamChunk = (delta, finishReason = null) => {
     const chunk = {
       id: completionId,
@@ -1313,13 +1563,7 @@ async function handleChat(req, res) {
         if (!streamStarted) {
           streamStarted = true;
           if (body.model === "auto" || !body.model) streamModel = provider.model;
-          res.writeHead(200, {
-            "content-type": "text/event-stream; charset=utf-8",
-            "cache-control": "no-cache, no-transform",
-            connection: "keep-alive",
-            "x-accel-buffering": "no",
-            "x-tomato-provider": provider.name
-          });
+          res.writeHead(200, streamHeaders(provider.name));
           if (!writeStreamChunk({ role: "assistant" })) {
             await new Promise(resolve => res.once("drain", resolve));
           }
@@ -1327,6 +1571,7 @@ async function handleChat(req, res) {
         if (!writeStreamChunk(delta)) await new Promise(resolve => res.once("drain", resolve));
       } : undefined
     });
+    queueShadowComparison(team, completionBody, completion);
     if (!body.stream) {
       res.setHeader("x-tomato-provider", completion.provider);
       res.setHeader("x-tomato-cache-hit", String(completion.cacheHit));
@@ -1337,13 +1582,7 @@ async function handleChat(req, res) {
     if (!streamStarted) {
       streamStarted = true;
       streamModel = result.model;
-      res.writeHead(200, {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-cache, no-transform",
-        connection: "keep-alive",
-        "x-accel-buffering": "no",
-        "x-tomato-provider": completion.provider
-      });
+      res.writeHead(200, streamHeaders(completion.provider));
       writeStreamChunk({ role: "assistant" });
     }
     const choice = result.choices[0];
@@ -1362,6 +1601,15 @@ async function handleChat(req, res) {
       })}\n\n`);
     }
     res.write("data: [DONE]\n\n");
+    if (benchmarkTiming) {
+      const gatewayOverheadMs = Math.max(0,
+        performance.now() - gatewayStarted - completion.providerElapsedMs + completion.streamForwardingMs);
+      res.addTrailers({
+        "x-tomato-provider-time-ms": completion.providerElapsedMs.toFixed(3),
+        "x-tomato-stream-forwarding-ms": completion.streamForwardingMs.toFixed(3),
+        "x-tomato-gateway-overhead-ms": gatewayOverheadMs.toFixed(3)
+      });
+    }
     res.end();
   } catch (error) {
     releaseStreamingBudget(team.id, reservation);
@@ -1417,7 +1665,9 @@ async function handle(req, res) {
     }
     if (route !== "POST /api/agent/refund" && !requireAdmin(req, res)) return;
     if (route === "GET /api/teams") {
-      const teams = db.prepare("SELECT id, name, rpm, budget_inr, spent_inr, token_budget, tokens_used, blocked_topics, policy, created_at FROM teams ORDER BY created_at DESC").all();
+      const teams = db.prepare(`SELECT id, name, rpm, budget_inr, spent_inr, token_budget, tokens_used,
+        blocked_topics, policy, shadow_enabled, shadow_sample_rate, shadow_candidate,
+        shadow_budget_inr, shadow_spent_inr, created_at FROM teams ORDER BY created_at DESC`).all();
       return sendJson(res, 200, { teams: teams.map(t => ({ ...t, blocked_topics: JSON.parse(t.blocked_topics) })) });
     }
     if (route === "POST /api/teams") {
@@ -1435,6 +1685,12 @@ async function handle(req, res) {
       const tokenBudget = body.token_budget === undefined ? existing.token_budget : Number(body.token_budget);
       const policy = body.policy === undefined ? existing.policy : body.policy;
       const blockedTopics = body.blocked_topics === undefined ? JSON.parse(existing.blocked_topics) : body.blocked_topics;
+      const shadowEnabled = body.shadow_enabled === undefined ? Boolean(existing.shadow_enabled) : body.shadow_enabled;
+      const shadowSampleRate = body.shadow_sample_rate === undefined
+        ? existing.shadow_sample_rate : Number(body.shadow_sample_rate);
+      const shadowCandidate = body.shadow_candidate === undefined ? existing.shadow_candidate : body.shadow_candidate;
+      const shadowBudget = body.shadow_budget_inr === undefined
+        ? existing.shadow_budget_inr : Number(body.shadow_budget_inr);
       if (!Number.isInteger(rpm) || rpm < 1) return sendJson(res, 400, { error: "rpm must be a positive integer" });
       if (!Number.isFinite(budget) || budget < 0) return sendJson(res, 400, { error: "budget_inr must be a non-negative number" });
       if (!Number.isInteger(tokenBudget) || tokenBudget < 0) {
@@ -1446,16 +1702,49 @@ async function handle(req, res) {
       if (!["cheapest", "fastest", "best-quality"].includes(policy)) {
         return sendJson(res, 400, { error: "policy must be cheapest, fastest, or best-quality" });
       }
+      if (typeof shadowEnabled !== "boolean") {
+        return sendJson(res, 400, { error: "shadow_enabled must be a boolean" });
+      }
+      if (!Number.isFinite(shadowSampleRate) || shadowSampleRate < 0 || shadowSampleRate > 1) {
+        return sendJson(res, 400, { error: "shadow_sample_rate must be between 0 and 1" });
+      }
+      if (typeof shadowCandidate !== "string") {
+        return sendJson(res, 400, { error: "shadow_candidate must be a provider name" });
+      }
+      if (!Number.isFinite(shadowBudget) || shadowBudget < 0) {
+        return sendJson(res, 400, { error: "shadow_budget_inr must be a non-negative number" });
+      }
+      const configuredCandidate = providers.find(provider =>
+        provider.name === shadowCandidate && !provider.local && provider.apiKey);
+      if (shadowEnabled && (!configuredCandidate || shadowSampleRate <= 0 || shadowBudget <= 0)) {
+        return sendJson(res, 400, {
+          error: "Enabled shadow traffic requires a configured external candidate, a positive sample rate, and a positive spend cap"
+        });
+      }
       const updated = {
         rpm,
         budget,
         tokenBudget,
         policy,
-        topics: JSON.stringify(blockedTopics)
+        topics: JSON.stringify(blockedTopics),
+        shadowEnabled: shadowEnabled ? 1 : 0,
+        shadowSampleRate,
+        shadowCandidate,
+        shadowBudget
       };
-      db.prepare("UPDATE teams SET rpm = ?, budget_inr = ?, token_budget = ?, policy = ?, blocked_topics = ? WHERE id = ?")
-        .run(updated.rpm, updated.budget, updated.tokenBudget, updated.policy, updated.topics, teamMatch[1]);
-      return sendJson(res, 200, { id: teamMatch[1], ...updated, blocked_topics: JSON.parse(updated.topics) });
+      db.prepare(`UPDATE teams SET rpm = ?, budget_inr = ?, token_budget = ?, policy = ?, blocked_topics = ?,
+        shadow_enabled = ?, shadow_sample_rate = ?, shadow_candidate = ?, shadow_budget_inr = ? WHERE id = ?`)
+        .run(updated.rpm, updated.budget, updated.tokenBudget, updated.policy, updated.topics,
+          updated.shadowEnabled, updated.shadowSampleRate, updated.shadowCandidate, updated.shadowBudget, teamMatch[1]);
+      return sendJson(res, 200, {
+        id: teamMatch[1],
+        ...updated,
+        shadow_enabled: Boolean(updated.shadowEnabled),
+        shadow_sample_rate: updated.shadowSampleRate,
+        shadow_candidate: updated.shadowCandidate,
+        shadow_budget_inr: updated.shadowBudget,
+        blocked_topics: JSON.parse(updated.topics)
+      });
     }
     const keyRoute = /^\/api\/teams\/([^/]+)\/keys$/.exec(url.pathname);
     if (keyRoute && req.method === "GET") {
@@ -1501,6 +1790,36 @@ async function handle(req, res) {
       const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 100));
       return sendJson(res, 200, { traces: db.prepare(`SELECT tr.*, t.name AS team_name FROM traces tr
         JOIN teams t ON t.id = tr.team_id ORDER BY created_at DESC LIMIT ?`).all(limit) });
+    }
+    if (route === "GET /api/shadow") {
+      const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+      const summary = db.prepare(`SELECT COUNT(*) AS comparisons,
+        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN status = 'skipped_budget' THEN 1 ELSE 0 END) AS skipped_budget,
+        SUM(CASE WHEN status = 'dropped' THEN 1 ELSE 0 END) AS dropped,
+        SUM(CASE WHEN status = 'completed' AND output_changed = 1 THEN 1 ELSE 0 END) AS changed,
+        SUM(candidate_cost_inr) AS candidate_spend_inr,
+        AVG(CASE WHEN status = 'completed' THEN candidate_latency_ms END) AS avg_candidate_latency_ms
+        FROM shadow_comparisons`).get();
+      const comparisons = db.prepare(`SELECT sc.*, t.name AS team_name FROM shadow_comparisons sc
+        JOIN teams t ON t.id = sc.team_id ORDER BY sc.created_at DESC LIMIT ?`).all(limit);
+      return sendJson(res, 200, {
+        summary: {
+          ...summary,
+          dropped: summary.dropped || 0,
+          candidate_spend_inr: summary.candidate_spend_inr || 0,
+          avg_candidate_latency_ms: summary.avg_candidate_latency_ms || 0,
+        },
+        queue: {
+          pending: shadowQueue.length,
+          running: shadowActive,
+          capacity: SHADOW_QUEUE_CAPACITY,
+          pending_bytes: shadowQueueBytes,
+          max_bytes: SHADOW_QUEUE_MAX_BYTES
+        },
+        comparisons
+      });
     }
     if (route === "GET /api/cache") {
       return sendJson(res, 200, { entries: cacheEntries.length, hit_rate: (() => {

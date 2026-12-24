@@ -61,15 +61,16 @@ Admin endpoints use `X-Admin-Token: <TOMATO_ADMIN_TOKEN>`.
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/teams` | Create a team and one-time API key. Accepts `name`, `rpm`, `budget_inr`, `token_budget`, `policy`, and `blocked_topics`. |
-| `GET /api/teams`, `PATCH /api/teams/{id}` | View or update team settings. |
+| `GET /api/teams`, `PATCH /api/teams/{id}` | View or update team settings, including `shadow_enabled`, `shadow_sample_rate` (0–1), `shadow_candidate`, and `shadow_budget_inr`. |
 | `GET /api/teams/{id}/keys` | List key IDs, labels, and creation timestamps for a team. |
 | `POST /api/teams/{id}/keys` | Create an additional team API key. Accepts an optional `label`. |
 | `DELETE /api/teams/{id}/keys/{keyId}` | Revoke a team API key; the team's final key cannot be revoked. |
 | `GET /api/providers` | Provider configuration status. |
 | `GET /api/metrics`, `GET /api/traces` | Workspace metrics and recent request traces. |
+| `GET /api/shadow` | Shadow comparison outcomes, spend, queue state, and dropped-job count. |
 | `GET /api/cache` | Cache size and hit rate. |
 
-API key secrets are returned only when created; store them securely. Key-list responses contain metadata only. The dashboard uses these admin APIs to manage team budgets, routing, blocked topics, and API keys alongside workspace usage and activity.
+API key secrets are returned only when created; store them securely. Key-list responses contain metadata only. The dashboard uses these admin APIs to manage team budgets, routing, blocked topics, shadow settings, and API keys alongside workspace usage and activity.
 
 ## Prompt registry and evals
 
@@ -105,6 +106,31 @@ These two routes do not require the admin token. Disable eval mode outside autom
 
 `POST /api/agent/refund` accepts `{"api_key":"...","order_id":"ORD-1001"}`. The demo requires the model to call `lookup_order`, checks the seeded SQLite mock orders table, then asks the model to explain the result. Both model requests go through the gateway. The database contains `ORD-1001` (delivered/refundable) and `ORD-1002` (shipped/not refundable); traces appear in the dashboard.
 
+## G2 load benchmark
+
+Run `npm run load:test` to launch an isolated gateway and a local Groq-compatible streaming provider. It uses a temporary SQLite database and placeholder credentials; it does not call real providers. Defaults are one 50-stream warm-up wave followed by 10 measured waves of 50 concurrent streams each. Requests use unique prompts and `temperature: 0.7` to avoid cache hits. The script verifies that the mock provider observed all 50 streams concurrently and that all 550 requests reached the async trace store.
+
+For benchmark requests only, enabled with the eval-mode flag and `X-Tomato-Benchmark: true`, the gateway returns timing trailers. Provider-excluded gateway overhead is calculated server-side as request-handler elapsed time minus upstream provider-call time, plus time spent forwarding stream deltas. The load script exits unsuccessfully if the measured overhead p95 is 50 ms or higher. Customize the run with `npm run load:test -- --concurrency=50 --rounds=10 --provider-ms=300`.
+
+Five runs on Windows NT 10.0.26300, Node v26.14.0, and an AMD Ryzen 3 5300U each observed 50 concurrent streams and 550 persisted traces:
+
+| Metric | Five-run p95 range |
+| --- | ---: |
+| Provider-excluded gateway overhead | 17.27–17.77 ms |
+| Full client-observed stream duration | 932–998 ms |
+| Upstream provider-call span | 821–921 ms |
+| Mock provider handler duration (300 ms target) | 405–438 ms |
+
+The G2 overhead target passed in these local synthetic runs. The full stream duration includes provider-call time; these results are machine- and test-specific, not a production latency guarantee.
+
+## G3 shadow traffic
+
+Shadow traffic is disabled by default for each team. In the team administration dialog, enable it, choose a configured external candidate provider, set a sample rate from 0.1% to 100%, and set a positive INR spend cap. The gateway samples only successful, non-cache primary completions where the selected primary and candidate providers differ.
+
+The gateway enqueues a copy of the already-redacted messages after the primary completion. Candidate requests run asynchronously and do not delay or change the response delivered to the caller. Tool definitions are not sent to candidates, and candidate tool calls are recorded as output only; they are never executed. Candidate output is redacted and stored, truncated to 4,000 characters, for admin comparison. The dashboard shows status, whether normalized outputs differ, candidate latency, estimated cost, and candidate output. Output differences are comparison signals, not an accuracy or quality judgment.
+
+Shadow calls have a separate per-team spend cap and do not consume the team's primary token or spend budget. The cap is based on configured price estimates and is cumulative; raising it does not reset prior shadow spend. `TOMATO_SHADOW_QUEUE_CAPACITY` (default 200), `TOMATO_SHADOW_CONCURRENCY` (default 2), and `TOMATO_SHADOW_QUEUE_MAX_BYTES` (default 16 MiB) bound in-memory work. Queue saturation is counted as dropped; candidate failures and spend-cap skips are visible in `/api/shadow`. The queue is process-local and not durable, so queued work may be lost on a process crash. Since candidate results and outputs are persisted for admins, enable shadowing only for teams whose data policy permits this.
+
 ## Operations and known limits
 
 - Provider diagnostics are JSON logs: `provider_configuration`, `provider_attempt_failed`, and `provider_fallback_selected`. Error details are scrubbed; prompts and API keys are not intentionally logged.
@@ -112,8 +138,8 @@ These two routes do not require the admin token. Disable eval mode outside autom
 - Cache entries are in-memory, team/model isolated, capped at 5,000, and expire by TTL. When Gemini is configured, semantic matches use Gemini embedding vectors; embedding usage is included in team token/spend accounting. Without Gemini, only exact cache matches are available. Only explicit `temperature: 0` requests without tools or structured output are cached.
 - RPM counters and cache entries are process-local. SQLite WAL persists teams, keys, prompts, evals, orders, and traces. Requests reserve an estimated token/cost amount before provider calls and reconcile it against returned usage atomically. Provider costs are configurable estimates, not live price discovery.
 - Trace writes are handed to a worker thread and do not wait for provider completion. The worker shares the SQLite database; eval jobs run in the server process and are not durable jobs.
+- Shadow jobs run in a bounded in-process queue; they are best-effort and not durable.
 - Circuit breakers open after three provider failures for 15 seconds, then allow a half-open probe. Retryable errors get one bounded retry before trying the next provider. Chaos fallback and mocked provider streaming/retry cases are covered by `npm test`.
-- No 50-stream load-test results or provider-excluded latency measurements are claimed.
 
 For a local Docker run:
 

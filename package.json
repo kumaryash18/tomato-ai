@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node --env-file=.env --experimental-sqlite server.js",
     "dev": "node --watch --env-file=.env --experimental-sqlite server.js",
-    "test": "node --experimental-sqlite --test"
+    "test": "node --experimental-sqlite --test",
+    "load:test": "node scripts/g2-load.js"
   },
   "engines": {
     "node": ">=22.5"
