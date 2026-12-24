@@ -229,6 +229,25 @@ test("eval hooks, gateway, policies, streaming, and reference agent work end to 
     assert.equal(typeof metrics.body.p50_latency_ms, "number");
     assert.equal(typeof metrics.body.p95_latency_ms, "number");
     assert.ok(Array.isArray(metrics.body.teams));
+    const utcDate = new Date().toISOString().slice(0, 10);
+    const dailySpend = await json(`/api/analytics/spend?date=${utcDate}`, {
+      headers: { "x-admin-token": "test-admin" }
+    });
+    assert.equal(dailySpend.status, 200);
+    assert.equal(dailySpend.body.date, utcDate);
+    assert.equal(dailySpend.body.timezone, "UTC");
+    assert.ok(Array.isArray(dailySpend.body.teams));
+    assert.ok(dailySpend.body.teams.some(team => team.name === "eval-team"));
+    const unauthenticatedSpend = await json(`/api/analytics/spend?date=${utcDate}`);
+    assert.equal(unauthenticatedSpend.status, 401);
+    const defaultDailySpend = await json("/api/analytics/spend", {
+      headers: { "x-admin-token": "test-admin" }
+    });
+    assert.equal(defaultDailySpend.body.date, new Date(Date.now() - 86400000).toISOString().slice(0, 10));
+    const invalidSpendDate = await json("/api/analytics/spend?date=2026-02-30", {
+      headers: { "x-admin-token": "test-admin" }
+    });
+    assert.equal(invalidSpendDate.status, 400);
     assert.match(startupError, /"reason":"explicit_local_model"/);
   } finally {
     child.kill("SIGTERM");

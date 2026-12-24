@@ -1,0 +1,21 @@
+{
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "tomatoAdminToken",
+      "description": "Tomato AI Platform admin token",
+      "password": true
+    }
+  ],
+  "servers": {
+    "tomato-ai-platform": {
+      "type": "stdio",
+      "command": "node",
+      "args": ["${workspaceFolder}/mcp-server.mjs"],
+      "env": {
+        "TOMATO_PLATFORM_URL": "http://127.0.0.1:8080",
+        "TOMATO_ADMIN_TOKEN": "${input:tomatoAdminToken}"
+      }
+    }
+  }
+}
