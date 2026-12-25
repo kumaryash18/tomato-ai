@@ -4,7 +4,7 @@ An OpenAI-compatible LLM gateway and internal platform for teams using Gemini an
 
 ## Architecture
 
-The current implementation is a single deployable Node.js service, not a set of independently deployed microservices:
+The current implementation is a single deployable Node.js service, not a set of independently deployed microservices. HTTP routing is built with **Fastify** (low overhead, declarative routes) while the gateway business logic stays in plain modules.
 
 - **Gateway/data plane:** `POST /v1/chat/completions` authenticates team keys, applies limits and guardrails, selects providers, streams completions, and performs retries/fallback.
 - **Control plane and dashboard:** the same HTTP service hosts admin APIs and the static dashboard for teams, keys, budgets, policies, prompts, traces, and shadow comparisons.
@@ -13,6 +13,34 @@ The current implementation is a single deployable Node.js service, not a set of 
 - **MCP analytics:** a separate stdio MCP server exposes read-only team-spend tools backed by the admin analytics API.
 
 Provider requests stay on the gateway hot path; trace persistence is handed off asynchronously. The current SQLite and in-process components are suitable for a single-instance demonstration. Horizontal scaling requires shared storage, limits, cache, and durable queue services.
+
+### Project structure
+
+```text
+server.js                 # Entry point: boot DB/trace worker, start Fastify app
+trace-worker.js           # Worker thread for async trace persistence
+src/
+  app.js                  # Fastify app wiring, hooks, public/admin route registration
+  config.js               # Environment config and provider catalog
+  db.js                   # SQLite schema, migrations, prepared statements
+  errors.js               # JSON-body parsing and OpenAI-compatible error handling
+  budget.js               # API-key auth, RPM limits, streaming budget reservations
+  cache.js                # Exact + semantic prompt cache
+  completion.js           # Completion pipeline and eval runner
+  gateway-client.js       # Loopback client for the refund reference agent
+  privacy.js              # PII redaction and safe provider logging
+  provider-client.js      # Gemini/OpenAI/local adapters and schema validation
+  provider-router.js      # Policy routing and circuit breakers
+  shadow.js               # Bounded async shadow-comparison queue
+  teams.js                # Team provisioning shared by admin/eval routes
+  traces.js               # Trace queue and worker lifecycle
+  utils.js                # Shared helpers (tokens, pagination, templates)
+  routes/
+    chat.js               # POST /v1/chat/completions (SSE-aware)
+    agent.js              # POST /api/agent/refund
+    eval.js               # Eval-mode bootstrap routes
+    admin/                # Admin teams, observability, prompts/evals routes
+```
 
 ## Capabilities
 
