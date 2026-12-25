@@ -15,6 +15,7 @@ const chatRoutes = require("./routes/chat");
 const agentRoutes = require("./routes/agent");
 const evalRoutes = require("./routes/eval");
 const adminRoutes = require("./routes/admin");
+const remoteMcpRoutes = require("./routes/mcp");
 
 function createApp(getGatewayUrl) {
   const app = Fastify({ bodyLimit: MAX_BODY_BYTES });
@@ -49,6 +50,7 @@ function createApp(getGatewayUrl) {
   app.register(agentRoutes);
   if (EVAL_MODE) app.register(evalRoutes);
   app.register(adminRoutes);
+  app.register(remoteMcpRoutes);
   return app;
 }
 

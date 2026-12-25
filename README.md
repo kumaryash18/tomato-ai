@@ -10,7 +10,7 @@ The current implementation is a single deployable Node.js service, not a set of 
 - **Control plane and dashboard:** the same HTTP service hosts admin APIs and the static dashboard for teams, keys, budgets, policies, prompts, traces, and shadow comparisons.
 - **Persistence and background work:** SQLite stores teams, API keys, prompts, eval results, orders, and traces. A worker thread persists traces asynchronously. Eval execution and the bounded shadow queue run in the server process.
 - **Reference application:** a refund agent invokes `lookup_order` against seeded mock orders, then uses the gateway to produce the customer-facing explanation.
-- **MCP analytics:** a separate stdio MCP server exposes read-only team-spend tools backed by the admin analytics API.
+- **MCP analytics:** a local stdio server exposes admin-wide spend analytics; the gateway also serves a remote, team-scoped Streamable HTTP MCP endpoint.
 
 Provider requests stay on the gateway hot path; trace persistence is handed off asynchronously. The current SQLite and in-process components are suitable for a single-instance demonstration. Horizontal scaling requires shared storage, limits, cache, and durable queue services.
 
@@ -39,6 +39,7 @@ src/
     chat.js               # POST /v1/chat/completions (SSE-aware)
     agent.js              # POST /api/agent/refund
     eval.js               # Eval-mode bootstrap routes
+    mcp.js                # Authenticated remote MCP endpoint at POST /mcp
     admin/                # Admin teams, observability, prompts/evals routes
 ```
 
@@ -52,7 +53,7 @@ src/
 - **Prompt registry and evals:** versioned templates, datasets, asynchronous runs across prompt versions and model selectors, and promotion without a deploy.
 - **Observability:** request traces, token and estimated INR accounting, route/provider/fallback/cache details, dashboard metrics, and daily team-spend analytics.
 - **Shadow traffic:** opt-in asynchronous candidate comparisons with sampling, an isolated spend cap, and a bounded in-memory queue. Shadow results never change the primary response.
-- **MCP bonus:** read-only `get_top_spending_team` and `get_team_spend` tools for daily spend analytics.
+- **MCP bonus:** local admin-wide spend tools plus remote, team-scoped spend and recent-request tools.
 
 ## Local development
 
@@ -83,6 +84,7 @@ The HTTP service listens on port `8080` by default (or `PORT` when set); the das
 | `TOMATO_SHADOW_QUEUE_CAPACITY`, `TOMATO_SHADOW_CONCURRENCY`, `TOMATO_SHADOW_QUEUE_MAX_BYTES` | Bounds for the in-process shadow queue. |
 | `TOMATO_PLATFORM_URL` | Platform base URL used by the MCP server; defaults to `http://127.0.0.1:8080`. |
 | `TOMATO_MCP_LOG_LEVEL` | MCP diagnostics: `off`, `info` (default), or `debug`. Logs are emitted to stderr. |
+| `TOMATO_MCP_ALLOWED_ORIGINS` | Optional comma-separated exact Origin allowlist for remote MCP requests. Requests without an Origin are accepted; supplied origins must be listed. |
 
 ## Gateway API
 
@@ -145,7 +147,7 @@ These hooks do not require the admin token and should remain disabled outside au
 
 The gateway retries retryable provider errors once with bounded backoff, then can fall back to another configured provider. Circuit breakers open after three provider failures for 15 seconds and then allow a half-open probe. Team budgets reserve estimated capacity before provider calls and reconcile against returned provider usage. Provider rates are configurable estimates, not live pricing.
 
-PII redaction is format-based, not a general-purpose detector. RPM counters and semantic cache entries are process-local. With Gemini configured, cache matching uses embedding vectors; without it, only exact matches are available. Cache entries are isolated by team and model, expire by TTL, and are capped at 5,000.
+PII redaction is format-based, not a general-purpose detector. RPM counters and semantic cache entries are process-local. Only non-streaming requests with explicit `temperature: 0`, and without tools or structured output, are cache-eligible. With Gemini configured, cache matching uses embedding vectors; without it, only exact matches are available. Cache entries are isolated by team and model, expire by TTL, and are capped at 5,000. Cache hits are logged as structured events without prompt content.
 
 ## Shadow traffic
 
@@ -172,9 +174,18 @@ Provider-excluded overhead passed the 50 ms target in these synthetic local runs
 
 ## MCP analytics
 
-The stdio MCP server exposes read-only `get_top_spending_team` and `get_team_spend` tools backed by the admin daily-spend API. Dates use UTC calendar days; omitted dates mean yesterday. Spend is aggregated from persisted traces using configured INR estimates. The server requires `TOMATO_ADMIN_TOKEN`, optionally uses `TOMATO_PLATFORM_URL`, and reports platform errors rather than returning an empty-looking result.
+The **local stdio MCP server** exposes admin-wide `get_top_spending_team` and `get_team_spend` tools backed by the admin daily-spend API. Dates use UTC calendar days; omitted dates mean yesterday. Spend is aggregated from persisted traces using configured INR estimates. This server requires `TOMATO_ADMIN_TOKEN` and optionally uses `TOMATO_PLATFORM_URL`.
 
-Traffic diagnostics are structured JSON on stderr, keeping stdout available for MCP protocol messages. `TOMATO_MCP_LOG_LEVEL=debug` includes tool arguments and response data, which may contain team names and spend totals.
+The gateway also exposes a **remote Streamable HTTP MCP server** at `POST /mcp`, on the same HTTPS origin as the platform. Authenticate with `Authorization: Bearer <TEAM_API_KEY>`. Remote tools are scoped to the authenticated key's team:
+
+- `get_my_team_spend` returns that team's daily spend and request count. The date is UTC and defaults to yesterday.
+- `get_my_recent_requests` returns recent trace metadata (provider, token counts, cost, latency, cache/fallback flags, status, and timestamp), but never prompt or message contents.
+
+The remote endpoint applies the team's RPM limit and rejects supplied `Origin` headers unless they exactly match an entry in `TOMATO_MCP_ALLOWED_ORIGINS`. This prevents browser-origin requests from being accepted implicitly. The remote endpoint does not expose workspace-wide spend; use the local stdio server for admin-wide analytics.
+
+For a Claude custom connector or another remote MCP client, configure the endpoint URL as `https://<platform-host>/mcp` and provide a team API key using Bearer authentication. The client must support Streamable HTTP. No separately deployed MCP process is needed for this remote endpoint; it is served by the gateway.
+
+The local stdio process writes structured JSON diagnostics to stderr, keeping stdout available for MCP protocol messages. `TOMATO_MCP_LOG_LEVEL=debug` includes tool arguments and response data, which may contain team names and spend totals.
 
 ## Build and deployment
 

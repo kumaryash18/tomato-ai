@@ -37,6 +37,7 @@ function isBlocked(messages, topics) {
  */
 async function runCompletion(req, team, body, options = {}) {
   const started = Date.now();
+  const requestId = options.requestId || crypto.randomUUID();
   let providerElapsedMs = 0;
   let streamForwardingMs = 0;
   const trace = value => { if (!options.noTrace) pushTrace(value); };
@@ -86,8 +87,16 @@ async function runCompletion(req, team, body, options = {}) {
       });
     }
   }
+  let cached = null;
   if (cacheEnabled) {
-    const cached = exactCached || getCached(team.id, request, query, team.policy);
+    cached = exactCached || getCached(team.id, request, query, team.policy);
+    if (cached) {
+      logProviderEvent("cache_hit", {
+        request_id: requestId,
+        team_id: team.id,
+        match: exactCached ? "exact" : "semantic"
+      });
+    }
     if (cached) {
       trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: cached.provider,
         promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: embeddingCost,
@@ -136,7 +145,6 @@ async function runCompletion(req, team, body, options = {}) {
   const candidates = routeProviders(team.policy, body.model);
   const explicitLocalModel = providers.some(provider => provider.local &&
     (provider.name === body.model || provider.model === body.model));
-  const requestId = options.requestId || crypto.randomUUID();
   let selected = null;
   let output = null;
   let lastError = null;
@@ -317,8 +325,9 @@ async function runCompletion(req, team, body, options = {}) {
     usage: { prompt_tokens: output.usage.prompt_tokens, completion_tokens: output.usage.completion_tokens,
       total_tokens: output.usage.prompt_tokens + output.usage.completion_tokens }
   };
-  if (cacheable && !options.bypassCache) setCached(team.id, request, query,
-    { result, provider: selected.name, usage: output.usage }, team.policy);
+  if (cacheable && !options.bypassCache) {
+    setCached(team.id, request, query, { result, provider: selected.name, usage: output.usage }, team.policy);
+  }
   trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: selected.name,
     promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
     embeddingTokens, costInr: cost + embeddingCost, latencyMs: Date.now() - started, cacheHit: false,

@@ -93,6 +93,12 @@ test("embedding cache reuses similar answers only within the owning team", async
     const first = await request(firstKey, "Can I refund my delivered order?");
     assert.equal(first.status, 200);
     assert.equal(first.headers.get("x-tomato-cache-hit"), "false");
+    const exact = await request(firstKey, "Can I refund my delivered order?");
+    assert.equal(exact.status, 200);
+    assert.equal(exact.headers.get("x-tomato-cache-hit"), "true");
+    assert.equal((await exact.json()).choices[0].message.content, "A refund is available.");
+    assert.equal(generationCount, 1, "an identical eligible request should not call the provider again");
+
     const similar = await request(firstKey, "Is a return possible for my delivered order?");
     assert.equal(similar.status, 200);
     assert.equal(similar.headers.get("x-tomato-cache-hit"), "true");
@@ -114,6 +120,7 @@ test("embedding cache reuses similar answers only within the owning team", async
     assert.ok(cacheTrace);
     assert.ok(cacheTrace.embedding_tokens > 0);
     assert.ok(cacheTrace.cost_inr > 0);
+    assert.match(errors, /"event":"cache_hit"/);
   } finally {
     child.kill("SIGTERM");
     await new Promise(resolve => {
