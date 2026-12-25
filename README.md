@@ -66,7 +66,7 @@ npm test
 npm start
 ```
 
-The HTTP service listens on port `8080` by default (or `PORT` when set); the dashboard is served from the same origin. `npm run load:test` runs the isolated synthetic streaming benchmark without calling real providers.
+The HTTP service listens on port `8080` by default (or `PORT` when set); the dashboard is served from the same origin.
 
 ## Configuration
 
@@ -155,22 +155,21 @@ Shadow traffic is disabled by default. Per-team configuration selects a candidat
 
 Comparison outputs are redacted and stored up to 4,000 characters. Output differences indicate textual change, not quality or correctness. Candidate spend is estimated and isolated from the primary team budget. Queue capacity and concurrency are bounded; saturation is counted as dropped. The queue is in-memory and best-effort, so queued jobs can be lost on process restart.
 
-## Observability and benchmark
+## Observability and hosted load test
 
 Trace persistence is handed to a worker thread and does not wait for provider completion. Traces record route, provider, usage, estimated cost, latency, cache hit, fallback, and status. Provider diagnostic events are JSON logs; error details are scrubbed and prompts/API keys are not intentionally logged.
 
-`npm run load:test` starts an isolated gateway and local Groq-compatible mock stream provider, uses a temporary SQLite database, and makes no real provider calls. The default run is one warm-up wave and ten measured waves of 50 concurrent streams (550 requests total). It verifies 50 simultaneous mock streams and trace persistence for all requests. Unique prompts and `temperature: 0.7` prevent cache hits.
+The following manual load test was run against the hosted Railway deployment:
 
-Five local runs on Windows NT 10.0.26300, Node v26.14.0, and an AMD Ryzen 3 5300U each observed 50 concurrent streams and 550 persisted traces:
+It used one temperature-0 warm-up request, then two batches of 25 requests at 25 concurrent connections with the same prompt: `temperature: 0` (cache-eligible) and `temperature: 0.7` (cache bypass). The reported Autocannon results were:
 
-| Metric | Five-run p95 range |
-| --- | ---: |
-| Provider-excluded gateway overhead | 17.27–17.77 ms |
-| Full client-observed stream duration | 932–998 ms |
-| Upstream provider-call span | 821–921 ms |
-| Mock provider handler duration (300 ms target) | 405–438 ms |
+| Batch | Requests / concurrency | p50 latency | Average latency | Maximum latency | Duration / average throughput |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Temperature-0 warm-up | 1 / 1 | 620 ms | 620 ms | 620 ms | 1.03 s |
+| Temperature 0 | 25 / 25 | 564 ms | 564.16 ms | 621 ms | 1.05 s / 25 req/s |
+| Temperature 0.7 | 25 / 25 | 1,583 ms | 1,729.68 ms | 4,684 ms | 5.07 s / 5 req/s |
 
-Provider-excluded overhead passed the 50 ms target in these synthetic local runs. They are machine- and mock-provider-specific, not a production latency guarantee. The benchmark can be configured with `npm run load:test -- --concurrency=50 --rounds=10 --provider-ms=300`.
+The cached-path batch was faster than the provider-backed batch in this run. Autocannon's summary reports timings, not per-response cache headers or status codes; confirm cache hits separately using the `x-tomato-cache-hit` response header, `cache_hit` application logs, or `GET /api/cache`. This was a single manual hosted run, not a controlled benchmark or a 50-connection test.
 
 ## MCP analytics
 

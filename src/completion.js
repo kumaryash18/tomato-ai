@@ -7,7 +7,6 @@
  */
 
 const crypto = require("node:crypto");
-const { performance } = require("node:perf_hooks");
 const { GEMINI_EMBEDDING_COST, providers } = require("./config");
 const { db, getTeam } = require("./db");
 const { cleanMessages, logProviderEvent, redact, redactStrings, safeProviderError } = require("./privacy");
@@ -38,8 +37,6 @@ function isBlocked(messages, topics) {
 async function runCompletion(req, team, body, options = {}) {
   const started = Date.now();
   const requestId = options.requestId || crypto.randomUUID();
-  let providerElapsedMs = 0;
-  let streamForwardingMs = 0;
   const trace = value => { if (!options.noTrace) pushTrace(value); };
   const safeMessages = cleanMessages(body.messages || []);
   const blocked = isBlocked(safeMessages, JSON.parse(team.blocked_topics || "[]"));
@@ -107,9 +104,7 @@ async function runCompletion(req, team, body, options = {}) {
         provider: cached.provider,
         usage: { prompt_tokens: 0, completion_tokens: 0 },
         cacheHit: true,
-        latencyMs: Date.now() - started,
-        providerElapsedMs,
-        streamForwardingMs
+        latencyMs: Date.now() - started
       };
     }
   }
@@ -172,46 +167,29 @@ async function runCompletion(req, team, body, options = {}) {
         }
         const streamCallback = options.onDelta && !body.response_format
           ? async (delta, source) => {
-            const callbackStarted = performance.now();
-            try {
-              const hasContent = typeof delta.content === "string" && delta.content.length > 0;
-              const hasToolCall = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
-              if (!hasContent && !hasToolCall) return;
-              streamOutputStarted = true;
-              if (typeof delta.content === "string") streamedText += delta.content;
-              for (const toolCall of delta.tool_calls || []) {
-                if (toolCall.function && typeof toolCall.function.arguments === "string") {
-                  streamedText += toolCall.function.arguments;
-                }
+            const hasContent = typeof delta.content === "string" && delta.content.length > 0;
+            const hasToolCall = Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0;
+            if (!hasContent && !hasToolCall) return;
+            streamOutputStarted = true;
+            if (typeof delta.content === "string") streamedText += delta.content;
+            for (const toolCall of delta.tool_calls || []) {
+              if (toolCall.function && typeof toolCall.function.arguments === "string") {
+                streamedText += toolCall.function.arguments;
               }
-              return await options.onDelta(delta, source);
-            } finally {
-              streamForwardingMs += performance.now() - callbackStarted;
             }
+            return options.onDelta(delta, source);
           }
           : null;
-        const providerStarted = performance.now();
-        let candidate;
-        try {
-          candidate = await callProvider(provider, request, false, streamCallback);
-        } finally {
-          providerElapsedMs += performance.now() - providerStarted;
-        }
+        let candidate = await callProvider(provider, request, false, streamCallback);
         const schemaIssue = body.response_format && body.response_format.type === "json_schema"
           ? validateSchema(candidate.message.content, body.response_format.json_schema)
           : null;
         if (schemaIssue) {
           const firstUsage = candidate.usage;
-          const repairStarted = performance.now();
-          let repaired;
-          try {
-            repaired = await callProvider(provider, {
-              ...request,
-              messages: [...safeMessages, { role: "system", content: `Repair the previous output: ${schemaIssue}. Match the JSON schema exactly.` }]
-            }, true);
-          } finally {
-            providerElapsedMs += performance.now() - repairStarted;
-          }
+          const repaired = await callProvider(provider, {
+            ...request,
+            messages: [...safeMessages, { role: "system", content: `Repair the previous output: ${schemaIssue}. Match the JSON schema exactly.` }]
+          }, true);
           const remainingIssue = validateSchema(repaired.message.content, body.response_format.json_schema);
           if (remainingIssue) throw Object.assign(new Error(`Output did not satisfy JSON schema after repair: ${remainingIssue}`), { status: 502 });
           candidate = {
@@ -337,9 +315,7 @@ async function runCompletion(req, team, body, options = {}) {
     provider: selected.name,
     usage: output.usage,
     cacheHit: false,
-    latencyMs: Date.now() - started,
-    providerElapsedMs,
-    streamForwardingMs
+    latencyMs: Date.now() - started
   };
 }
 

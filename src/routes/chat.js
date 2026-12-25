@@ -5,13 +5,10 @@
  *
  * Authentication and RPM limiting run in `preParsing` so they happen before
  * request bodies are read (matching the original gateway). SSE responses take
- * over the raw Fastify reply via `hijack()` to preserve streaming backpressure
- * and benchmark trailers.
+ * over the raw Fastify reply via `hijack()` to preserve streaming backpressure.
  */
 
 const crypto = require("node:crypto");
-const { performance } = require("node:perf_hooks");
-const { EVAL_MODE } = require("../config");
 const { now } = require("../utils");
 const { openAiError } = require("../errors");
 const { authenticate, releaseStreamingBudget, reserveStreamingBudget, rpmAllowed } = require("../budget");
@@ -46,8 +43,6 @@ module.exports = async function chatRoutes(app) {
       request.team = team;
     }
   }, async (request, reply) => {
-    const gatewayStarted = performance.now();
-    const benchmarkTiming = EVAL_MODE && request.headers["x-tomato-benchmark"] === "true";
     const team = request.team;
     const body = request.body;
 
@@ -89,10 +84,7 @@ module.exports = async function chatRoutes(app) {
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
       "x-accel-buffering": "no",
-      "x-tomato-provider": providerName,
-      ...(benchmarkTiming ? {
-        trailer: "x-tomato-provider-time-ms, x-tomato-stream-forwarding-ms, x-tomato-gateway-overhead-ms"
-      } : {})
+      "x-tomato-provider": providerName
     });
     const writeStreamChunk = (delta, finishReason = null) => {
       const chunk = {
@@ -160,15 +152,6 @@ module.exports = async function chatRoutes(app) {
         })}\n\n`);
       }
       raw.write("data: [DONE]\n\n");
-      if (benchmarkTiming) {
-        const gatewayOverheadMs = Math.max(0,
-          performance.now() - gatewayStarted - completion.providerElapsedMs + completion.streamForwardingMs);
-        raw.addTrailers({
-          "x-tomato-provider-time-ms": completion.providerElapsedMs.toFixed(3),
-          "x-tomato-stream-forwarding-ms": completion.streamForwardingMs.toFixed(3),
-          "x-tomato-gateway-overhead-ms": gatewayOverheadMs.toFixed(3)
-        });
-      }
       raw.end();
     } catch (error) {
       releaseStreamingBudget(team.id, reservation);

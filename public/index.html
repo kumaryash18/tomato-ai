@@ -1132,15 +1132,16 @@
       button.disabled = true;
       setStatus("Creating team…", "loading");
       try {
+        const teamName = $("#teamName").value.trim() || "team";
         const result = await api("/api/teams", { method: "POST", body: JSON.stringify({
-          name: $("#teamName").value.trim(),
+          name: teamName,
           rpm: Number($("#teamRpm").value),
           budget_inr: Number($("#teamBudget").value),
           token_budget: Number($("#teamTokenBudget").value),
           policy: $("#teamPolicy").value,
           blocked_topics: parseTopics($("#teamBlockedTopics").value)
         }) });
-        $("#newKeyText").textContent = `API key for ${result.name} (shown once): ${result.api_key}`;
+        $("#newKeyText").textContent = `API key for ${teamName} (shown once): ${result.api_key}`;
         $("#newKeyBanner").hidden = false;
         $("#createTeamDialog").close();
         setStatus("Team created", "success");
