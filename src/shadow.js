@@ -7,17 +7,15 @@
 
 const crypto = require("node:crypto");
 const { performance } = require("node:perf_hooks");
-const {
-  providers,
-  SHADOW_QUEUE_CAPACITY,
-  SHADOW_CONCURRENCY,
-  SHADOW_QUEUE_MAX_BYTES
-} = require("./config");
+const { providers } = require("./config");
 const { db, getTeam } = require("./db");
 const { cleanMessages, redact, safeProviderError } = require("./privacy");
 const { countTokens, estimateCost, messageText, now } = require("./utils");
 const { callProvider } = require("./provider-client");
 
+const SHADOW_QUEUE_CAPACITY = 200;
+const SHADOW_CONCURRENCY = 2;
+const SHADOW_QUEUE_MAX_BYTES = 16 * 1024 * 1024;
 const shadowQueue = [];
 let shadowActive = 0;
 let shadowQueueBytes = 0;

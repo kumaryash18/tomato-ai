@@ -75,9 +75,7 @@ test("shadow traffic is opt-in, asynchronous, tool-isolated, and spend-capped", 
       GEMINI_BASE_URL: `http://127.0.0.1:${providerPort}/v1beta`,
       GEMINI_MODEL: "gemini-shadow-test",
       GROQ_API_KEY: "test-groq-key",
-      GROQ_BASE_URL: `http://127.0.0.1:${providerPort}/v1/openai`,
-      TOMATO_SHADOW_QUEUE_CAPACITY: "2",
-      TOMATO_SHADOW_CONCURRENCY: "1"
+      GROQ_BASE_URL: `http://127.0.0.1:${providerPort}/v1/openai`
     },
     stdio: ["ignore", "pipe", "pipe"]
   });

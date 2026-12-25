@@ -81,7 +81,6 @@ The HTTP service listens on port `8080` by default (or `PORT` when set); the das
 | `GEMINI_EMBEDDING_MODEL` | Embedding model for semantic-cache matching; defaults to `gemini-embedding-001`. |
 | `GEMINI_COST_PER_1K_TOKENS_INR`, `GROQ_COST_PER_1K_TOKENS_INR`, `GEMINI_EMBEDDING_COST_PER_1K_TOKENS_INR` | Configurable rates used for estimated INR accounting. |
 | `TOMATO_CACHE_THRESHOLD`, `TOMATO_CACHE_TTL_SECONDS` | Semantic-cache similarity threshold and entry lifetime. |
-| `TOMATO_SHADOW_QUEUE_CAPACITY`, `TOMATO_SHADOW_CONCURRENCY`, `TOMATO_SHADOW_QUEUE_MAX_BYTES` | Bounds for the in-process shadow queue. |
 | `TOMATO_PLATFORM_URL` | Platform base URL used by the MCP server; defaults to `http://127.0.0.1:8080`. |
 | `TOMATO_MCP_LOG_LEVEL` | MCP diagnostics: `off`, `info` (default), or `debug`. Logs are emitted to stderr. |
 | `TOMATO_MCP_ALLOWED_ORIGINS` | Optional comma-separated exact Origin allowlist for remote MCP requests. Requests without an Origin are accepted; supplied origins must be listed. |
