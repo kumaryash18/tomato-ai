@@ -9,7 +9,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-test("remote MCP uses Streamable HTTP and limits spend tools to the authenticated team", async () => {
+test("remote MCP uses Streamable HTTP with admin-wide spend access", async () => {
   const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "tomato-remote-mcp-"));
   const child = spawn(process.execPath, ["--experimental-sqlite", path.join(__dirname, "..", "server.js")], {
     cwd: path.join(__dirname, ".."),
@@ -84,7 +84,7 @@ test("remote MCP uses Streamable HTTP and limits spend tools to the authenticate
     const rejectedOrigin = await fetch(`${baseUrl}/mcp`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${firstTeam.api_key}`,
+        authorization: "Bearer remote-mcp-test-admin",
         "content-type": "application/json",
         origin: new URL(baseUrl).origin
       },
@@ -92,31 +92,54 @@ test("remote MCP uses Streamable HTTP and limits spend tools to the authenticate
     });
     assert.equal(rejectedOrigin.status, 403);
 
+    const teamKeyDenied = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${firstTeam.api_key}`,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} })
+    });
+    assert.equal(teamKeyDenied.status, 401);
+
     const transport = new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`), {
-      requestInit: { headers: { authorization: `Bearer ${firstTeam.api_key}` } }
+      requestInit: { headers: { authorization: "Bearer remote-mcp-test-admin" } }
     });
     client = new Client({ name: "tomato-remote-mcp-test", version: "1.0.0" });
     await client.connect(transport);
     const tools = await client.listTools();
     assert.deepEqual(tools.tools.map(tool => tool.name).sort(), [
-      "get_my_recent_requests",
-      "get_my_team_spend"
+      "get_team_spend",
+      "get_top_spending_team"
     ]);
 
     const today = new Date().toISOString().slice(0, 10);
-    const spend = await client.callTool({ name: "get_my_team_spend", arguments: { date: today } });
-    assert.equal(spend.structuredContent.team_name, "Remote MCP Team A");
-    assert.equal(spend.structuredContent.request_count, 1);
-    assert.ok(spend.structuredContent.spend_inr > 0);
+    const spend = await client.callTool({ name: "get_team_spend", arguments: { date: today } });
+    assert.equal(spend.structuredContent.request_count, 2);
+    assert.equal(spend.structuredContent.teams.length, 2);
+    assert.deepEqual(spend.structuredContent.teams.map(team => team.name).sort(), [
+      "Remote MCP Team A",
+      "Remote MCP Team B"
+    ]);
+    assert.ok(spend.structuredContent.total_spend_inr > 0);
 
-    const recent = await client.callTool({
-      name: "get_my_recent_requests",
-      arguments: { limit: 5 }
+    const filteredSpend = await client.callTool({
+      name: "get_team_spend",
+      arguments: { date: today, team_name: "Remote MCP Team A" }
     });
-    assert.equal(recent.structuredContent.requests.length, 1);
-    assert.equal(recent.structuredContent.requests[0].status, 200);
-    assert.equal(JSON.stringify(recent.structuredContent).includes("Remote MCP Team B"), false);
-    assert.equal(JSON.stringify(recent.structuredContent).includes("Create a trace"), false);
+    assert.equal(filteredSpend.structuredContent.request_count, 1);
+    assert.deepEqual(filteredSpend.structuredContent.teams.map(team => team.name), ["Remote MCP Team A"]);
+
+    const topTeam = await client.callTool({ name: "get_top_spending_team", arguments: { date: today } });
+    assert.ok(["Remote MCP Team A", "Remote MCP Team B"].includes(
+      topTeam.structuredContent.top_spending_team.name
+    ));
+    assert.equal(topTeam.structuredContent.request_count, 2);
+    assert.match(errors, /"event":"remote_mcp_request_authenticated"/);
+    assert.match(errors, /"event":"remote_mcp_tool_completed"/);
+    assert.match(errors, /"tool":"get_team_spend"/);
+    assert.doesNotMatch(errors, /Create a trace for remote MCP scope testing/);
+    assert.doesNotMatch(errors, new RegExp(firstTeam.api_key));
   } finally {
     if (client) await client.close();
     if (child.exitCode === null) {

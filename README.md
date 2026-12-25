@@ -10,7 +10,7 @@ The current implementation is a single deployable Node.js service, not a set of 
 - **Control plane and dashboard:** the same HTTP service hosts admin APIs and the static dashboard for teams, keys, budgets, policies, prompts, traces, and shadow comparisons.
 - **Persistence and background work:** SQLite stores teams, API keys, prompts, eval results, orders, and traces. A worker thread persists traces asynchronously. Eval execution and the bounded shadow queue run in the server process.
 - **Reference application:** a refund agent invokes `lookup_order` against seeded mock orders, then uses the gateway to produce the customer-facing explanation.
-- **MCP analytics:** a local stdio server exposes admin-wide spend analytics; the gateway also serves a remote, team-scoped Streamable HTTP MCP endpoint.
+- **MCP analytics:** local stdio and remote Streamable HTTP MCP endpoints expose admin-wide spend analytics.
 
 Provider requests stay on the gateway hot path; trace persistence is handed off asynchronously. The current SQLite and in-process components are suitable for a single-instance demonstration. Horizontal scaling requires shared storage, limits, cache, and durable queue services.
 
@@ -53,7 +53,7 @@ src/
 - **Prompt registry and evals:** versioned templates, datasets, asynchronous runs across prompt versions and model selectors, and promotion without a deploy.
 - **Observability:** request traces, token and estimated INR accounting, route/provider/fallback/cache details, dashboard metrics, and daily team-spend analytics.
 - **Shadow traffic:** opt-in asynchronous candidate comparisons with sampling, an isolated spend cap, and a bounded in-memory queue. Shadow results never change the primary response.
-- **MCP bonus:** local admin-wide spend tools plus remote, team-scoped spend and recent-request tools.
+- **MCP bonus:** local and remote admin-wide spend analytics tools.
 
 ## Local development
 
@@ -82,7 +82,7 @@ The HTTP service listens on port `8080` by default (or `PORT` when set); the das
 | `GEMINI_COST_PER_1K_TOKENS_INR`, `GROQ_COST_PER_1K_TOKENS_INR`, `GEMINI_EMBEDDING_COST_PER_1K_TOKENS_INR` | Configurable rates used for estimated INR accounting. |
 | `TOMATO_CACHE_THRESHOLD`, `TOMATO_CACHE_TTL_SECONDS` | Semantic-cache similarity threshold and entry lifetime. |
 | `TOMATO_PLATFORM_URL` | Platform base URL used by the MCP server; defaults to `http://127.0.0.1:8080`. |
-| `TOMATO_MCP_LOG_LEVEL` | MCP diagnostics: `off`, `info` (default), or `debug`. Logs are emitted to stderr. |
+| `TOMATO_MCP_LOG_LEVEL` | Local stdio MCP diagnostics: `off`, `info` (default), or `debug`. Logs are emitted to stderr. |
 | `TOMATO_MCP_ALLOWED_ORIGINS` | Optional comma-separated exact Origin allowlist for remote MCP requests. Requests without an Origin are accepted; supplied origins must be listed. |
 
 ## Gateway API
@@ -154,36 +154,34 @@ Shadow traffic is disabled by default. Per-team configuration selects a candidat
 
 Comparison outputs are redacted and stored up to 4,000 characters. Output differences indicate textual change, not quality or correctness. Candidate spend is estimated and isolated from the primary team budget. Queue capacity and concurrency are bounded; saturation is counted as dropped. The queue is in-memory and best-effort, so queued jobs can be lost on process restart.
 
-## Observability and hosted load test
+## Observability and G2 load test
 
 Trace persistence is handed to a worker thread and does not wait for provider completion. Traces record route, provider, usage, estimated cost, latency, cache hit, fallback, and status. Provider diagnostic events are JSON logs; error details are scrubbed and prompts/API keys are not intentionally logged.
 
-The following manual load test was run against the hosted Railway deployment:
+The local G2 benchmark used a mock provider with a 300 ms target, 50 concurrent streams, one 50-stream warm-up wave, and ten measured waves (500 measured streams):
 
-It used one temperature-0 warm-up request, then two batches of 25 requests at 25 concurrent connections with the same prompt: `temperature: 0` (cache-eligible) and `temperature: 0.7` (cache bypass). The reported Autocannon results were:
+| Metric | p50 | p95 | p99 |
+| --- | ---: | ---: | ---: |
+| Client-observed total latency | 735.38 ms | 1,009.47 ms | — |
+| Provider-call time | 682.66 ms | 932.34 ms | — |
+| Provider-excluded gateway overhead | 13.70 ms | 18.07 ms | 19.01 ms |
 
-| Batch | Requests / concurrency | p50 latency | Average latency | Maximum latency | Duration / average throughput |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Temperature-0 warm-up | 1 / 1 | 620 ms | 620 ms | 620 ms | 1.03 s |
-| Temperature 0 | 25 / 25 | 564 ms | 564.16 ms | 621 ms | 1.05 s / 25 req/s |
-| Temperature 0.7 | 25 / 25 | 1,583 ms | 1,729.68 ms | 4,684 ms | 5.07 s / 5 req/s |
-
-The cached-path batch was faster than the provider-backed batch in this run. Autocannon's summary reports timings, not per-response cache headers or status codes; confirm cache hits separately using the `x-tomato-cache-hit` response header, `cache_hit` application logs, or `GET /api/cache`. This was a single manual hosted run, not a controlled benchmark or a 50-connection test.
+The provider-excluded p95 was below the 50 ms G2 target. These results are from a local mock-provider run, not a hosted performance guarantee.
 
 ## MCP analytics
 
 The **local stdio MCP server** exposes admin-wide `get_top_spending_team` and `get_team_spend` tools backed by the admin daily-spend API. Dates use UTC calendar days; omitted dates mean yesterday. Spend is aggregated from persisted traces using configured INR estimates. This server requires `TOMATO_ADMIN_TOKEN` and optionally uses `TOMATO_PLATFORM_URL`.
 
-The gateway also exposes a **remote Streamable HTTP MCP server** at `POST /mcp`, on the same HTTPS origin as the platform. Authenticate with `Authorization: Bearer <TEAM_API_KEY>`. Remote tools are scoped to the authenticated key's team:
+The gateway also exposes a **remote Streamable HTTP MCP server** at `/mcp`, on the same HTTPS origin as the platform. Authenticate with `Authorization: Bearer <TOMATO_ADMIN_TOKEN>`. This is privileged admin access across all teams; team API keys are not accepted. It exposes the same tools as the local MCP server:
 
-- `get_my_team_spend` returns that team's daily spend and request count. The date is UTC and defaults to yesterday.
-- `get_my_recent_requests` returns recent trace metadata (provider, token counts, cost, latency, cache/fallback flags, status, and timestamp), but never prompt or message contents.
+- `get_top_spending_team` finds the highest-spend team for a UTC date (defaults to yesterday).
+- `get_team_spend` lists daily spend and request counts for all teams, optionally filtered by exact team name.
 
-The remote endpoint applies the team's RPM limit and rejects supplied `Origin` headers unless they exactly match an entry in `TOMATO_MCP_ALLOWED_ORIGINS`. This prevents browser-origin requests from being accepted implicitly. The remote endpoint does not expose workspace-wide spend; use the local stdio server for admin-wide analytics.
+The remote endpoint rejects supplied `Origin` headers unless they exactly match an entry in `TOMATO_MCP_ALLOWED_ORIGINS`. Keep `TOMATO_ADMIN_TOKEN` secret: remote MCP clients using it can access spend analytics across the workspace.
 
-For a Claude custom connector or another remote MCP client, configure the endpoint URL as `https://<platform-host>/mcp` and provide a team API key using Bearer authentication. The client must support Streamable HTTP. No separately deployed MCP process is needed for this remote endpoint; it is served by the gateway.
+For a Claude custom connector or another remote MCP client, configure the endpoint URL as `https://<platform-host>/mcp` and provide `TOMATO_ADMIN_TOKEN` as the Bearer token. The client must support Streamable HTTP. No separately deployed MCP process is needed for this remote endpoint; it is served by the gateway.
 
-The local stdio process writes structured JSON diagnostics to stderr, keeping stdout available for MCP protocol messages. `TOMATO_MCP_LOG_LEVEL=debug` includes tool arguments and response data, which may contain team names and spend totals.
+The local stdio process writes structured JSON diagnostics to stderr, keeping stdout available for MCP protocol messages. `TOMATO_MCP_LOG_LEVEL=debug` includes tool arguments and response data, which may contain team names and spend totals. Remote MCP requests and tool outcomes are logged by the hosted gateway as structured JSON events, including request/team IDs, tool names, status, and duration; API keys, tool arguments, and results are not logged.
 
 ## Build and deployment
 
