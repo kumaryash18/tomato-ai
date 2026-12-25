@@ -7,7 +7,7 @@
  * and serves the Fastify application. Business logic is split across `src/`:
  *   - src/config.js            environment and provider catalog
  *   - src/db.js                schema, migrations, prepared statements
- *   - src/utils.js / privacy.js shared helpers and PII redaction
+ *   - src/utils.js / privacy.js shared helpers and PII detection/redaction
  *   - src/traces.js            async trace queue and worker lifecycle
  *   - src/cache.js             exact + semantic prompt cache
  *   - src/provider-router.js   policy routing and circuit breakers
@@ -21,7 +21,7 @@
 const { PORT, providers } = require("./src/config");
 const { db, closeDatabase } = require("./src/db");
 const { now } = require("./src/utils");
-const { redact } = require("./src/privacy");
+const { detectPII, redact } = require("./src/privacy");
 const { startTraceWorker, closeTraceWorker } = require("./src/traces");
 const { vectorize, similarity } = require("./src/cache");
 const { validateSchema } = require("./src/provider-client");
@@ -63,4 +63,4 @@ function start() {
 if (require.main === module) start();
 
 // Re-exported for unit tests that exercise helpers directly.
-module.exports = { redact, vectorize, similarity, validateSchema, start, closeDatabase };
+module.exports = { detectPII, redact, vectorize, similarity, validateSchema, start, closeDatabase };

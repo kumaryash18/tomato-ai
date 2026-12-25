@@ -37,11 +37,13 @@ function isBlocked(messages, topics) {
 async function runCompletion(req, team, body, options = {}) {
   const started = Date.now();
   const requestId = options.requestId || crypto.randomUUID();
+  const policy = options.effectivePolicy || team.policy;
+  const traceRoute = options.abVariant ? `ab-${options.abVariant}:${policy}` : policy;
   const trace = value => { if (!options.noTrace) pushTrace(value); };
   const safeMessages = cleanMessages(body.messages || []);
   const blocked = isBlocked(safeMessages, JSON.parse(team.blocked_topics || "[]"));
   if (blocked) {
-    trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+    trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: null,
       promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: Date.now() - started,
       cacheHit: false, fallback: false, status: 400, createdAt: now() });
     throw Object.assign(new Error("Request violates the team's blocked-topics policy"), { status: 400, code: "blocked_topic" });
@@ -50,12 +52,12 @@ async function runCompletion(req, team, body, options = {}) {
   const request = { ...body, messages: safeMessages, tools: body.tools ? redactStrings(body.tools) : undefined };
   const cacheable = !body.stream && !body.tools && !body.response_format && body.temperature === 0;
   const cacheEnabled = cacheable && !options.bypassCache;
-  const exactCached = cacheEnabled ? getCached(team.id, request, null, team.policy) : null;
+  const exactCached = cacheEnabled ? getCached(team.id, request, null, policy) : null;
   if (cacheEnabled && !exactCached && !options.noTrace) {
     const current = getTeam.get(team.id);
     if (current && (current.tokens_used >= current.token_budget || current.spent_inr >= current.budget_inr)) {
       const tokenLimit = current.tokens_used >= current.token_budget;
-      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: null,
         promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: Date.now() - started,
         cacheHit: false, fallback: false, status: 429, createdAt: now() });
       throw Object.assign(new Error(tokenLimit ? "Team token budget exhausted" : "Team budget exhausted"), {
@@ -74,7 +76,7 @@ async function runCompletion(req, team, body, options = {}) {
       WHERE id = ? AND spent_inr + ? <= budget_inr AND tokens_used + ? <= token_budget`)
       .run(embeddingCost, embeddingTokens, team.id, embeddingCost, embeddingTokens).changes === 1;
     if (!charged) {
-      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: "gemini",
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: "gemini",
         promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: 0,
         latencyMs: Date.now() - started, cacheHit: false, fallback: false, status: 429, createdAt: now() });
       const current = getTeam.get(team.id);
@@ -86,7 +88,7 @@ async function runCompletion(req, team, body, options = {}) {
   }
   let cached = null;
   if (cacheEnabled) {
-    cached = exactCached || getCached(team.id, request, query, team.policy);
+    cached = exactCached || getCached(team.id, request, query, policy);
     if (cached) {
       logProviderEvent("cache_hit", {
         request_id: requestId,
@@ -95,7 +97,7 @@ async function runCompletion(req, team, body, options = {}) {
       });
     }
     if (cached) {
-      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: cached.provider,
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: cached.provider,
         promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: embeddingCost,
         latencyMs: Date.now() - started, cacheHit: true, fallback: false, status: 200, createdAt: now() });
       const result = { ...cached.result, usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 } };
@@ -113,7 +115,7 @@ async function runCompletion(req, team, body, options = {}) {
     const current = getTeam.get(team.id);
     if (current && (current.tokens_used >= current.token_budget || current.spent_inr >= current.budget_inr)) {
       const tokenLimit = current.tokens_used >= current.token_budget;
-      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: null,
         promptTokens: 0, completionTokens: 0, costInr: 0, latencyMs: Date.now() - started,
         cacheHit: false, fallback: false, status: 429, createdAt: now() });
       throw Object.assign(new Error(tokenLimit ? "Team token budget exhausted" : "Team budget exhausted"), {
@@ -126,9 +128,9 @@ async function runCompletion(req, team, body, options = {}) {
   if (!options.noTrace && !reservation) {
     request.max_tokens = body.max_tokens === undefined ? 1024 : body.max_tokens;
     try {
-      reservation = reserveStreamingBudget(team, request, options.explicitMaxTokens);
+      reservation = reserveStreamingBudget(team, request, options.explicitMaxTokens, policy);
     } catch (error) {
-      trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+      trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: null,
         promptTokens: 0, completionTokens: 0, embeddingTokens, costInr: embeddingCost,
         latencyMs: Date.now() - started, cacheHit: false, fallback: false,
         status: error.status || 500, createdAt: now() });
@@ -137,7 +139,7 @@ async function runCompletion(req, team, body, options = {}) {
   }
 
   const chaosProvider = parseChaos(req);
-  const candidates = routeProviders(team.policy, body.model);
+  const candidates = routeProviders(policy, body.model);
   const explicitLocalModel = providers.some(provider => provider.local &&
     (provider.name === body.model || provider.model === body.model));
   let selected = null;
@@ -227,7 +229,7 @@ async function runCompletion(req, team, body, options = {}) {
           if (reservation) {
             settleStreamingBudget(team.id, reservation, partialCost, partialUsage.prompt_tokens + partialUsage.completion_tokens);
           }
-          trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: provider.name,
+          trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: provider.name,
             promptTokens: partialUsage.prompt_tokens, completionTokens: partialUsage.completion_tokens,
             embeddingTokens, costInr: partialCost + embeddingCost,
             latencyMs: Date.now() - started, cacheHit: false, fallback: fallbackWasUsed,
@@ -246,13 +248,13 @@ async function runCompletion(req, team, body, options = {}) {
     const status = lastError && lastError.status === 429 ? 429 : 503;
     if (!options.noTrace) logProviderEvent("provider_chain_failed", {
       request_id: requestId,
-      route: team.policy,
+      route: traceRoute,
       attempted_providers: attempted,
       failed_providers: providerFailures.map(failure => failure.provider),
       skipped_breaker_open: breakerSkips,
       message: lastError ? safeProviderError(lastError) : "No configured external provider; local fallback unavailable"
     });
-    trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: null,
+    trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: null,
       promptTokens: countTokens(messageText(safeMessages)), completionTokens: 0,
       embeddingTokens, costInr: embeddingCost,
       latencyMs: Date.now() - started, cacheHit: false,
@@ -262,7 +264,7 @@ async function runCompletion(req, team, body, options = {}) {
   if (!options.noTrace && (selected.local || providerFailures.length || breakerSkips.length)) {
     logProviderEvent("provider_fallback_selected", {
       request_id: requestId,
-      route: team.policy,
+      route: traceRoute,
       selected_provider: selected.name,
       failed_providers: [...new Set(providerFailures.map(failure => failure.provider))],
       skipped_breaker_open: breakerSkips,
@@ -285,7 +287,7 @@ async function runCompletion(req, team, body, options = {}) {
   if (!settled) {
     const current = getTeam.get(team.id);
     const tokenLimit = current && current.tokens_used + totalTokens > current.token_budget;
-    trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: selected.name,
+    trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: selected.name,
       promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
       embeddingTokens, costInr: cost + embeddingCost, latencyMs: Date.now() - started,
       cacheHit: false, fallback: fallbackUsed, status: 429, createdAt: now() });
@@ -304,9 +306,9 @@ async function runCompletion(req, team, body, options = {}) {
       total_tokens: output.usage.prompt_tokens + output.usage.completion_tokens }
   };
   if (cacheable && !options.bypassCache) {
-    setCached(team.id, request, query, { result, provider: selected.name, usage: output.usage }, team.policy);
+    setCached(team.id, request, query, { result, provider: selected.name, usage: output.usage }, policy);
   }
-  trace({ id: crypto.randomUUID(), teamId: team.id, route: team.policy, provider: selected.name,
+  trace({ id: crypto.randomUUID(), teamId: team.id, route: traceRoute, provider: selected.name,
     promptTokens: output.usage.prompt_tokens, completionTokens: output.usage.completion_tokens,
     embeddingTokens, costInr: cost + embeddingCost, latencyMs: Date.now() - started, cacheHit: false,
     fallback: fallbackUsed, status: 200, createdAt: now() });

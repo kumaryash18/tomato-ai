@@ -205,6 +205,18 @@ test("translates OpenAI-compatible messages and tool calls to and from Gemini", 
     assert.match(providerPiiPayload, /\[REDACTED_AADHAAR\]/);
     assert.match(providerPiiPayload, /\[REDACTED_PAN\]/);
 
+    const hindiPii = await request({
+      model: "auto",
+      messages: [{ role: "user", content: "नाम: राहुल शर्मा, पता: 12 एमजी रोड दिल्ली 110001, फोन: ९८७६५४३२१०, आधार: २३४५-६७८९-०१२३" }]
+    });
+    assert.equal(hindiPii.status, 200, JSON.stringify(hindiPii.body));
+    const providerHindiPayload = JSON.stringify(observed[4].body.contents);
+    assert.doesNotMatch(providerHindiPayload, /राहुल शर्मा|12 एमजी रोड दिल्ली 110001|९८७६५४३२१०|२३४५-६७८९-०१२३/);
+    assert.match(providerHindiPayload, /\[REDACTED_NAME\]/);
+    assert.match(providerHindiPayload, /\[REDACTED_ADDRESS\]/);
+    assert.match(providerHindiPayload, /\[REDACTED_PHONE\]/);
+    assert.match(providerHindiPayload, /\[REDACTED_AADHAAR\]/);
+
     const streamed = await fetch(`${baseUrl}/v1/chat/completions`, {
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },

@@ -35,10 +35,10 @@ function rpmAllowed(team) {
   return true;
 }
 
-function reserveStreamingBudget(team, request, explicitMaxTokens = true) {
+function reserveStreamingBudget(team, request, explicitMaxTokens = true, policy = team.policy) {
   const prompt = messageText(cleanMessages(request.messages || []));
   const estimatedPromptTokens = Math.max(countTokens(prompt), Math.ceil(prompt.length / 2) + 32);
-  const candidates = routeProviders(team.policy, request.model);
+  const candidates = routeProviders(policy, request.model);
   const highestRate = Math.max(...candidates.map(provider => provider.cost));
   const current = getTeam.get(team.id);
   if (!current) throw Object.assign(new Error("Team not found"), { status: 401, code: "invalid_team" });

@@ -87,6 +87,9 @@ if (!teamColumns.has("shadow_sample_rate")) db.exec("ALTER TABLE teams ADD COLUM
 if (!teamColumns.has("shadow_candidate")) db.exec("ALTER TABLE teams ADD COLUMN shadow_candidate TEXT NOT NULL DEFAULT ''");
 if (!teamColumns.has("shadow_budget_inr")) db.exec("ALTER TABLE teams ADD COLUMN shadow_budget_inr REAL NOT NULL DEFAULT 0");
 if (!teamColumns.has("shadow_spent_inr")) db.exec("ALTER TABLE teams ADD COLUMN shadow_spent_inr REAL NOT NULL DEFAULT 0");
+if (!teamColumns.has("ab_enabled")) db.exec("ALTER TABLE teams ADD COLUMN ab_enabled INTEGER NOT NULL DEFAULT 0");
+if (!teamColumns.has("ab_b_policy")) db.exec("ALTER TABLE teams ADD COLUMN ab_b_policy TEXT NOT NULL DEFAULT 'fastest'");
+if (!teamColumns.has("ab_split")) db.exec("ALTER TABLE teams ADD COLUMN ab_split REAL NOT NULL DEFAULT 0.5");
 const shadowColumns = new Set(db.prepare("PRAGMA table_info(shadow_comparisons)").all().map(column => column.name));
 if (!shadowColumns.has("primary_cost_inr")) db.exec("ALTER TABLE shadow_comparisons ADD COLUMN primary_cost_inr REAL NOT NULL DEFAULT 0");
 const evalColumns = new Set(db.prepare("PRAGMA table_info(eval_runs)").all().map(column => column.name));

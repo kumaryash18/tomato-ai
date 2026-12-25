@@ -12,7 +12,7 @@ const { createTeam } = require("../../teams");
 
 const TEAM_COLUMNS = `id, name, rpm, budget_inr, spent_inr, token_budget, tokens_used,
   blocked_topics, policy, shadow_enabled, shadow_sample_rate, shadow_candidate,
-  shadow_budget_inr, shadow_spent_inr, created_at`;
+  shadow_budget_inr, shadow_spent_inr, ab_enabled, ab_b_policy, ab_split, created_at`;
 
 module.exports = async function teamRoutes(app) {
   app.get("/api/teams", async request => {
@@ -50,6 +50,9 @@ module.exports = async function teamRoutes(app) {
     const shadowCandidate = body.shadow_candidate === undefined ? existing.shadow_candidate : body.shadow_candidate;
     const shadowBudget = body.shadow_budget_inr === undefined
       ? existing.shadow_budget_inr : Number(body.shadow_budget_inr);
+    const abEnabled = body.ab_enabled === undefined ? Boolean(existing.ab_enabled) : body.ab_enabled;
+    const abBPolicy = body.ab_b_policy === undefined ? existing.ab_b_policy : body.ab_b_policy;
+    const abSplit = body.ab_split === undefined ? existing.ab_split : Number(body.ab_split);
     if (!Number.isInteger(rpm) || rpm < 1) return reply.code(400).send({ error: "rpm must be a positive integer" });
     if (!Number.isFinite(budget) || budget < 0) {
       return reply.code(400).send({ error: "budget_inr must be a non-negative number" });
@@ -75,6 +78,15 @@ module.exports = async function teamRoutes(app) {
     if (!Number.isFinite(shadowBudget) || shadowBudget < 0) {
       return reply.code(400).send({ error: "shadow_budget_inr must be a non-negative number" });
     }
+    if (typeof abEnabled !== "boolean") {
+      return reply.code(400).send({ error: "ab_enabled must be a boolean" });
+    }
+    if (!["cheapest", "fastest", "best-quality"].includes(abBPolicy)) {
+      return reply.code(400).send({ error: "ab_b_policy must be cheapest, fastest, or best-quality" });
+    }
+    if (!Number.isFinite(abSplit) || abSplit < 0 || abSplit > 1) {
+      return reply.code(400).send({ error: "ab_split must be between 0 and 1" });
+    }
     const configuredCandidate = providers.find(provider =>
       provider.name === shadowCandidate && !provider.local && provider.apiKey);
     if (shadowEnabled && (!configuredCandidate || shadowSampleRate <= 0 || shadowBudget <= 0)) {
@@ -91,15 +103,23 @@ module.exports = async function teamRoutes(app) {
       shadowEnabled: shadowEnabled ? 1 : 0,
       shadowSampleRate,
       shadowCandidate,
-      shadowBudget
+      shadowBudget,
+      abEnabled: abEnabled ? 1 : 0,
+      abBPolicy,
+      abSplit
     };
     db.prepare(`UPDATE teams SET rpm = ?, budget_inr = ?, token_budget = ?, policy = ?, blocked_topics = ?,
-      shadow_enabled = ?, shadow_sample_rate = ?, shadow_candidate = ?, shadow_budget_inr = ? WHERE id = ?`)
+      shadow_enabled = ?, shadow_sample_rate = ?, shadow_candidate = ?, shadow_budget_inr = ?,
+      ab_enabled = ?, ab_b_policy = ?, ab_split = ? WHERE id = ?`)
       .run(updated.rpm, updated.budget, updated.tokenBudget, updated.policy, updated.topics,
-        updated.shadowEnabled, updated.shadowSampleRate, updated.shadowCandidate, updated.shadowBudget, teamId);
+        updated.shadowEnabled, updated.shadowSampleRate, updated.shadowCandidate, updated.shadowBudget,
+        updated.abEnabled, updated.abBPolicy, updated.abSplit, teamId);
     return {
       id: teamId,
       ...updated,
+      ab_enabled: Boolean(updated.abEnabled),
+      ab_b_policy: updated.abBPolicy,
+      ab_split: updated.abSplit,
       shadow_enabled: Boolean(updated.shadowEnabled),
       shadow_sample_rate: updated.shadowSampleRate,
       shadow_candidate: updated.shadowCandidate,

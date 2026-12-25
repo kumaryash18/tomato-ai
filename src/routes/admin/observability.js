@@ -30,6 +30,38 @@ module.exports = async function observabilityRoutes(app) {
     };
   });
 
+  // Live A/B metrics derived from traces tagged `ab-a:<policy>` / `ab-b:<policy>`.
+  app.get("/api/ab/metrics", async request => {
+    const filters = ["tr.route LIKE 'ab-%'"];
+    const params = [];
+    if (request.query.team_id) { filters.push("tr.team_id = ?"); params.push(request.query.team_id); }
+    const where = filters.join(" AND ");
+    const rows = db.prepare(`SELECT tr.route, tr.team_id, t.name AS team_name,
+      COUNT(*) AS requests, SUM(CASE WHEN tr.status >= 400 THEN 1 ELSE 0 END) AS errors,
+      AVG(tr.latency_ms) AS avg_latency_ms, AVG(tr.cost_inr) AS avg_cost_inr,
+      SUM(tr.cache_hit) AS cache_hits
+      FROM traces tr JOIN teams t ON t.id = tr.team_id
+      WHERE ${where} GROUP BY tr.route, tr.team_id ORDER BY tr.team_id, tr.route`).all(...params);
+    const latencies = db.prepare(`SELECT tr.route, tr.team_id, tr.latency_ms FROM traces tr
+      WHERE ${where} ORDER BY tr.latency_ms`).all(...params);
+    const byGroup = new Map();
+    for (const row of latencies) {
+      const key = `${row.team_id}\0${row.route}`;
+      if (!byGroup.has(key)) byGroup.set(key, []);
+      byGroup.get(key).push(row.latency_ms);
+    }
+    const variants = rows.map(row => {
+      const samples = byGroup.get(`${row.team_id}\0${row.route}`) || [];
+      return {
+        ...row,
+        error_rate: row.errors / row.requests,
+        cache_hit_rate: row.cache_hits / row.requests,
+        p95_latency_ms: samples.length ? samples[Math.ceil(0.95 * samples.length) - 1] : 0
+      };
+    });
+    return { variants };
+  });
+
   app.get("/api/traces", async request => {
     const paging = paginationParams(request.query, 10, 100, 100);
     const filters = [];

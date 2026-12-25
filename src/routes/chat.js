@@ -65,11 +65,17 @@ module.exports = async function chatRoutes(app) {
     }
     body.max_tokens = maxTokens;
 
+    // Basic A/B routing: split eligible `auto` requests between the team policy (A)
+    // and the configured B policy. The variant label is recorded on every trace.
+    const abEnabled = Boolean(team.ab_enabled) && (body.model === "auto" || !body.model);
+    const abVariant = abEnabled && Math.random() < team.ab_split ? "b" : "a";
+    const effectivePolicy = abVariant === "b" ? team.ab_b_policy : team.policy;
+
     // Streaming requests reserve their worst-case budget before any provider call.
     let reservation = null;
     if (body.stream) {
       try {
-        reservation = reserveStreamingBudget(team, body, explicitMaxTokens);
+        reservation = reserveStreamingBudget(team, body, explicitMaxTokens, effectivePolicy);
       } catch (error) {
         return rejectWithTrace(reply, team, error.status || 500, openAiError(error));
       }
@@ -107,6 +113,8 @@ module.exports = async function chatRoutes(app) {
       const completion = await runCompletion(request, team, body, {
         reservation,
         explicitMaxTokens,
+        effectivePolicy,
+        abVariant: abEnabled ? abVariant : null,
         completionId,
         onDelta: body.stream ? async (delta, provider) => {
           if (raw.destroyed) return;
