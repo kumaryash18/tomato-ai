@@ -15,7 +15,7 @@ Architecture, component flow, data model, and design trade-offs are documented i
 
 Before starting, edit `.env`:
 
-- Set `TOMATO_ADMIN_TOKEN` to a private local admin secret. For review, see **[TEST CREDENTIALS REQUIRED FOR REVIEWERS](#local-test-access)** below.
+- Set `TOMATO_ADMIN_TOKEN` to a private local admin secret. For review, see **[TEST CREDENTIALS REQUIRED FOR REVIEWERS](#Test-access)** below.
 - Add `GEMINI_API_KEY` and/or `GROQ_API_KEY` to use those providers. Both may be blank for local development; the gateway will use its deterministic local fallback.
 - Keep `TOMATO_EVAL_MODE=false` unless you specifically need the unauthenticated evaluation bootstrap endpoints.
 
@@ -43,13 +43,13 @@ The service listens on `http://localhost:8080` by default. Open `/` for the dash
 
 The MCP process does not automatically load `.env` when started with `npm run mcp`. To use the file directly, run `node --env-file=.env mcp-server.mjs`, or provide the variables through the MCP client's environment.
 
-## Local test access
+## Test access
 
 > ### 🔑 **TEST CREDENTIALS REQUIRED FOR REVIEWERS**
 >
 > Enter **`replace-with-a-long-random-secret`** in the dashboard login, send it as **`X-Admin-Token: replace-with-a-long-random-secret`** on admin APIs, or use **`Authorization: Bearer replace-with-a-long-random-secret`** for `/mcp`.
 >
-> **This is a public example value**
+> **This is a public example value for testing.**
 
 There are **no seeded user accounts or separate test logins**; the value of `TOMATO_ADMIN_TOKEN` in your local `.env` is the admin credential. Send it as `X-Admin-Token` for admin APIs and enter it in the dashboard.
 
